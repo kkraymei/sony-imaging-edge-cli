@@ -9,7 +9,7 @@ using System.Text;
 // Plan, approve, apply for export, preset and batch. See Approval.cs.
 //   iedt batch SRC OUT --format jpg --set ... --plan PLAN.json   preview, record inputs, write the plan
 //   iedt approve PLAN.json                                       a person confirms in a terminal
-//   iedt apply PLAN.json                                         runs the recorded command once with --apply
+//   iedt apply PLAN.json [--apply]                               preview; with --apply runs the recorded command once
 // Plans entirely inside a folder registered with `iedt trust` skip approve (Trust.cs).
 // Without a plan, --apply on these commands needs an interactive console or IEDT_DIRECT_APPLY=1.
 partial class Iedt {
@@ -108,9 +108,18 @@ partial class Iedt {
    return RollbackPlan(Full(args[1]),args.Length==3);
   }
   if(args.Length>0&&args[0]=="apply"){
-   Check(args.Length==2,"Use: iedt apply PLAN.json");
+   Check(args.Length==2||(args.Length==3&&args[2]=="--apply"),"Use: iedt apply PLAN.json [--apply]");
    string path=Full(args[1]);
    var plan=LoadPlan(path);
+   if(args.Length==2){
+    // Preview only, like lr apply: a Flow preview must never run the plan.
+    string trusted=TrustRefusal(path,plan);
+    string status=Approval.Status(path);
+    bool ready=status=="approved"||(status=="pending"&&trusted==null);
+    Print(new{preview=true,action="apply",plan=path,status,ready,inputs=((IEnumerable)plan["inputs"]).Cast<object>().Count(),
+     outputs=PlanTargets(plan).ToArray(),next=ready?"iedt apply "+QuoteArg(path)+" --apply":null});
+    return ready?0:2;
+   }
    var argv=PlanArgv(plan);
    Environment.CurrentDirectory=(string)plan["cwd"];
    CheckDrift(plan);
@@ -151,8 +160,8 @@ partial class Iedt {
    string refusal=TrustRefusal(path,LoadPlan(path));
    Print(new {plan=path,sha256=digest,code=digest.Substring(0,Approval.CodeLength),status=refusal==null?"trusted":"pending",
     inputs=((Array)state["inputs"]).Length,outputs=preview.ContainsKey("outputs")?preview["outputs"]:null,
-    next=refusal==null?"Inside the trusted folder; no approval needed: iedt apply "+QuoteArg(path)
-     :"A person runs: iedt approve "+QuoteArg(path)+" ; then: iedt apply "+QuoteArg(path)});
+    next=refusal==null?"Inside the trusted folder; no approval needed: iedt apply "+QuoteArg(path)+" --apply"
+     :"Approve (iedt approve "+QuoteArg(path)+" in a terminal, or --code after approval in chat), then: iedt apply "+QuoteArg(path)+" --apply"});
    return 0;
   }
   string cmd=Command(args);

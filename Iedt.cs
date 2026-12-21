@@ -333,7 +333,7 @@ partial class Iedt {
   var info=new ProcessStartInfo(adobe,"flow "+Quote(plan)+" --set "+Quote("input="+file)+(apply?" --apply":"")){UseShellExecute=false};
   using(var p=Process.Start(info)){p.WaitForExit();return p.ExitCode;}
  }
-  const string usage="iedt status | preset ARW OUT.xml [--preset FILE] [--set key=value]... [--apply] | read ARW|JPEG [--preset FILE] [--set key=value]... | inspect IMAGE | open ARW|JPEG [--apply] | export ARW|JPEG OUT.jpg|OUT.tif [--preset FILE] [--set key=value]... [--flow PLAN] [--apply] | batch SRC OUT [--input jpeg] --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--resume] [--apply] | flow PLAN IMAGE [--apply] | approve PLAN.json [--code DIGEST6] | apply PLAN.json | rollback PLAN.json [--apply] | trust [status|remove]  (read, export, preset and batch accept --silent; export, preset and batch accept --plan PLAN.json, and --apply from a non-interactive caller needs an approved plan)";
+  const string usage="iedt status | preset ARW OUT.xml [--preset FILE] [--set key=value]... [--apply] | read ARW|JPEG [--preset FILE] [--set key=value]... | inspect IMAGE | open ARW|JPEG [--apply] | export ARW|JPEG OUT.jpg|OUT.tif [--preset FILE] [--set key=value]... [--flow PLAN] [--apply] | batch SRC OUT [--input jpeg] --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--resume] [--apply] | flow PLAN IMAGE [--apply] | approve PLAN.json [--code DIGEST6] | apply PLAN.json [--apply] | rollback PLAN.json [--apply] | trust [status|remove]  (read, export, preset and batch accept --silent; export, preset and batch accept --plan PLAN.json, and --apply from a non-interactive caller needs an approved plan)";
  static int Main(string[] args){
   Console.OutputEncoding=new UTF8Encoding(false);
   try{
