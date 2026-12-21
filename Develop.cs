@@ -73,26 +73,47 @@ partial class Iedt {
   Msg.Send(GetParent(h),276,(value<<16)|4,h);
   Wait(()=>Send(h,1024)==value?h:IntPtr.Zero,"slider value "+id,5);
  }
+ // Batch sets lookOptional: a body whose look list has no Creative Look codes (e.g. ILCE-7M3 offers
+ // only Creative Style names) is rendered without the look instead of stopping the batch.
+ static bool lookOptional,lookSkipped;
+ static bool HasLookCode(string option){return looks.Keys.Any(k=>option.StartsWith(k+" "));}
+ static int FindLook(int pid,IntPtr main,out IntPtr box){
+  box=IntPtr.Zero;int index=-1;var options=new List<string>();
+  DateTime deadline=DateTime.UtcNow.AddSeconds(8),noCodesSince=DateTime.MaxValue;
+  lookSkipped=false;
+  do {
+   if(box==IntPtr.Zero)box=Find(pid,main,1302,"ComboBox");
+   if(box!=IntPtr.Zero&&Msg.IsWindowEnabled(box)){
+    options.Clear();
+    for(int i=0;i<Msg.Send(box,326,0,IntPtr.Zero);i++){
+     var b=new StringBuilder(512);
+     Check(Msg.Send(box,329,i,IntPtr.Zero)<512,"Long option");Msg.Read(box,328,i,b);
+     options.Add(b.ToString());
+     if(index<0&&b.ToString().StartsWith(look+" "))index=i;
+    }
+   }
+   if(index>=0)return index;
+   // A Creative Style list is complete once shown; require it to stay code-free briefly before deciding.
+   if(options.Count>0&&!options.Any(HasLookCode)){
+    if(noCodesSince==DateTime.MaxValue)noCodesSince=DateTime.UtcNow;
+    else if(DateTime.UtcNow-noCodesSince>TimeSpan.FromSeconds(1.5))break;
+   }else noCodesSince=DateTime.MaxValue;
+   Thread.Sleep(120);
+  }while(DateTime.UtcNow<deadline);
+  if(lookOptional&&options.Count>0&&!options.Any(HasLookCode)){
+   lookSkipped=true;
+   Console.Error.WriteLine("iedt-look-skip "+json.Serialize(new {pid,look,reason="no Creative Look on this body",options}));
+   return -1;
+  }
+  throw new Exception("Look unavailable on this RAW: "+look+" options="+json.Serialize(options));
+ }
  static void Adjust(int pid,IntPtr main){
   if(look!=null){
-   IntPtr box=IntPtr.Zero;int index=-1;
-   var deadline=DateTime.UtcNow.AddSeconds(8);
-   do {
-    if(box==IntPtr.Zero)box=Find(pid,main,1302,"ComboBox");
-    if(box!=IntPtr.Zero&&Msg.IsWindowEnabled(box)){
-     for(int i=0;i<Msg.Send(box,326,0,IntPtr.Zero);i++){
-      var b=new StringBuilder(512);
-      Check(Msg.Send(box,329,i,IntPtr.Zero)<512,"Long option");Msg.Read(box,328,i,b);
-      if(b.ToString().StartsWith(look+" ")){index=i;break;}
-     }
-    }
-    if(index>=0)break;
-    Thread.Sleep(120);
-   }while(DateTime.UtcNow<deadline);
-   Check(index>=0,"Look unavailable on this RAW: "+look);
+   IntPtr box;var index=FindLook(pid,main,out box);
    // Sony sometimes drops or reverts the change while the freshly loaded RAW is still settling.
    // Retry the native selection; the XML snapshot in ReadSettings still verifies ColorModeByNum.
-   for(int attempt=1;(box==IntPtr.Zero?-2:Send(box,327))!=index;attempt++){
+   // index<0 means the body has no Creative Look and a batch chose to skip it.
+   for(int attempt=1;index>=0&&(box==IntPtr.Zero?-2:Send(box,327))!=index;attempt++){
     if(box==IntPtr.Zero)box=Find(pid,main,1302,"ComboBox");
     Check(attempt<=3,"Look rejected by Sony");
     var clock=System.Diagnostics.Stopwatch.StartNew();
@@ -153,7 +174,7 @@ partial class Iedt {
   if(advanced)File.Delete(Path.Combine(dir,"apply.xml"));
   var raw=Values(doc);
   var extra=VerifyExtra(doc,raw);
-  var mismatches=expected.Where(e=>!geometry.Contains(e.Key)).Where(e=>!raw.ContainsKey(e.Key)||raw[e.Key]!=e.Value).Select(e=>e.Key+" expected "+e.Value+" actual "+(raw.ContainsKey(e.Key)?raw[e.Key].ToString():"missing")).ToArray();
+  var mismatches=expected.Where(e=>!geometry.Contains(e.Key)&&!(lookSkipped&&e.Key=="ColorModeByNum")).Where(e=>!raw.ContainsKey(e.Key)||raw[e.Key]!=e.Value).Select(e=>e.Key+" expected "+e.Value+" actual "+(raw.ContainsKey(e.Key)?raw[e.Key].ToString():"missing")).ToArray();
   Check(mismatches.Length==0,"Sony verification failed: "+String.Join(", ",mismatches)+" raw="+json.Serialize(raw));
   int mode=raw["WhiteBalanceMode"],dro=raw["enableDRO"],color=raw["ColorModeByNum"];
   if(preset!=null)using(var output=new FileStream(preset,FileMode.CreateNew))doc.Save(output);

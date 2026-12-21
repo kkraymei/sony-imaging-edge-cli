@@ -20,6 +20,7 @@ partial class Iedt {
   public int Width {get;set;}
   public int Height {get;set;}
   public int Depth {get;set;}
+  public bool LookSkipped {get;set;}
  }
  public sealed class BatchJournal {
   public int Version {get;set;}
@@ -57,10 +58,15 @@ partial class Iedt {
   return 2;
  }
  static object ItemView(BatchItem x){
-  if(x.Status=="done"&&x.Depth>0)return new {index=x.Index,input=x.Input,output=x.Output,status=x.Status,sha256=x.Sha256,bytes=x.Bytes,image=new {width=x.Width,height=x.Height,orientation=x.Orientation,displayWidth=x.Orientation>=5?x.Height:x.Width,displayHeight=x.Orientation>=5?x.Width:x.Height,depth=x.Depth,bytes=x.Bytes}};
-  if(x.Status=="done")return new {index=x.Index,input=x.Input,output=x.Output,status=x.Status,sha256=x.Sha256,bytes=x.Bytes};
-  return new {index=x.Index,input=x.Input,output=x.Output,status=x.Status,error=x.Error};
+  var v=new Dictionary<string,object>{{"index",x.Index},{"input",x.Input},{"output",x.Output},{"status",x.Status}};
+  if(x.Status=="done"){
+   v["sha256"]=x.Sha256;v["bytes"]=x.Bytes;
+   if(x.Depth>0)v["image"]=new {width=x.Width,height=x.Height,orientation=x.Orientation,displayWidth=x.Orientation>=5?x.Height:x.Width,displayHeight=x.Orientation>=5?x.Width:x.Height,depth=x.Depth,bytes=x.Bytes};
+   if(x.LookSkipped)v["lookSkipped"]=true;
+  }else v["error"]=x.Error;
+  return v;
  }
+ static string[] SkippedLooks(BatchJournal j){return j.Items.Where(x=>x.LookSkipped).Select(x=>Path.GetFileName(x.Input)).ToArray();}
  static void VerifyBatchOutput(BatchItem x,string format){
   try{VerifyBatchOutputCore(x,format);}catch(Exception e){x.Status="failed";x.Error=e.Message;throw;}
  }
@@ -80,6 +86,7 @@ partial class Iedt {
   var s=new StringBuilder();
   s.AppendLine("iedt-batch-v1");s.AppendLine(format);
    if(normalizeMirrored)s.AppendLine("jpeg-normalize-mirrored-v1");
+  if(look!=null&&lookOptional)s.AppendLine("look-skip-unsupported-v1");
   s.AppendLine(FileVersionInfo.GetVersionInfo(edit).FileVersion??"");
   s.AppendLine(HashFile(edit));
   s.AppendLine(template==null?"none":HashText(template.OuterXml));
@@ -95,21 +102,24 @@ partial class Iedt {
   return BatchCore(args,apply);
  }
  static int BatchCore(string[] args,bool apply){
-  string format=null,sourceArg=null,outArg=null;bool resume=false,jpeg=false,reuse=false;
+  string format=null,sourceArg=null,outArg=null;bool resume=false,jpeg=false,reuse=false,strictLook=false;
   for(int i=1;i<args.Length;i++){
    if(args[i]=="--format"){Check(format==null&&++i<args.Length,"Use --format jpg|tif|xml once");format=args[i].ToLowerInvariant();}
    else if(args[i]=="--input"){Check(!jpeg&&++i<args.Length&&args[i]=="jpeg","Use --input jpeg once");jpeg=true;}
    else if(args[i]=="--resume"){Check(!resume,"Duplicate --resume");resume=true;}
    else if(args[i]=="--reuse"){Check(!reuse,"Duplicate --reuse");reuse=true;}
+   else if(args[i]=="--strict-look"){Check(!strictLook,"Duplicate --strict-look");strictLook=true;}
    else if(args[i].StartsWith("--"))throw new Exception("Unknown batch option "+args[i]);
    else if(sourceArg==null)sourceArg=args[i];
    else if(outArg==null)outArg=args[i];
    else throw new Exception("Too many batch arguments");
   }
-  Check(sourceArg!=null&&outArg!=null&&format!=null,"Use: iedt batch SRC OUT --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--resume] [--apply]");
+  Check(sourceArg!=null&&outArg!=null&&format!=null,"Use: iedt batch SRC OUT --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--strict-look] [--resume] [--apply]");
   Check(new[]{ "jpg","tif","xml"}.Contains(format),"Batch format must be jpg, tif or xml");
   Check(!resume||apply,"--resume requires --apply");
   Check(!reuse||jpeg&&format=="jpg","--reuse requires --input jpeg and --format jpg");
+  Check(!strictLook||look!=null,"--strict-look requires --set look=...");
+  lookOptional=!jpeg&&!strictLook;
   Check(File.Exists(edit),"Missing Sony Edit");
   string source=Full(sourceArg),output=Full(outArg);
   Check(Directory.Exists(source),"Batch source directory not found: "+source);
@@ -179,7 +189,7 @@ partial class Iedt {
        int bits=format=="tif"?16:8;Inspect(item.Output,bits);
        using(var stream=File.OpenRead(item.Output))using(var image=Image.FromStream(stream,false,true)){item.Orientation=Orientation(image);item.Width=image.Width;item.Height=image.Height;item.Depth=bits;}
       }
-      item.Bytes=new FileInfo(item.Output).Length;item.Sha256=HashFile(item.Output);item.Status="done";item.Error=null;
+      item.Bytes=new FileInfo(item.Output).Length;item.Sha256=HashFile(item.Output);item.LookSkipped=lookSkipped;item.Status="done";item.Error=null;
       WriteBatchJournal(journalPath,journal);
      }catch(Exception e){
       item.Status="failed";item.Error=e.Message;
@@ -190,7 +200,7 @@ partial class Iedt {
     foreach(var x in journal.Items)VerifyBatchOutput(x,format);
     journal.Completed=true;WriteBatchJournal(journalPath,journal);
    }
-   Print(new {command="batch",preview=false,format,state="completed",outputs=journal.Items.Select(x=>x.Output).ToArray(),items=journal.Items.Select(ItemView).ToArray()});
+   Print(new {command="batch",preview=false,format,state="completed",outputs=journal.Items.Select(x=>x.Output).ToArray(),lookSkipped=SkippedLooks(journal),items=journal.Items.Select(ItemView).ToArray()});
    return 0;
   }catch(Exception e){return BatchFailure(journal,e.Message);}
   }finally{

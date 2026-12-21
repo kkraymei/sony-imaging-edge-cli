@@ -100,6 +100,7 @@ partial class Iedt {
   var root=Root(doc);
   foreach(var e in expected){
    if(e.Key=="ColorAberrationCorrection"||e.Key=="DistortionCorrection"||geometry.Contains(e.Key))continue;
+   if(lookSkipped&&e.Key=="ColorModeByNum")continue;
    var group=FieldNode(root,e.Key.StartsWith("Central")||e.Key=="PeripheralStrength"?"PeripheralIllumination":"Adjuster");
    FieldNode(group,e.Key).InnerText=e.Value.ToString(inv);
   }
@@ -197,6 +198,8 @@ partial class Iedt {
  }
  static void Prepare(int pid,IntPtr main,string dir){
   if(!advanced){Adjust(pid,main);return;}
+  // The XML path sets the look through ColorModeByNum; check the body offers Creative Look first.
+  if(look!=null){IntPtr box;FindLook(pid,main,out box);}
   var doc=template==null?Snapshot(pid,main,dir):(XmlDocument)template.CloneNode(true);
   Patch(doc);
   string path=Path.Combine(dir,"apply.xml");
