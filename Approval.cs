@@ -3,7 +3,7 @@
 //
 // A plan file is written once by the CLI and never edited. Its digest is the SHA-256 of its bytes.
 // `approve` shows the plan and records <plan>.approved only after a person types the digest prefix
-// in an interactive console. `apply` re-hashes the plan, requires a matching approval, and claims
+// in an interactive console, or, with --code, after the person approved that plan in a conversation. `apply` re-hashes the plan, requires a matching approval, and claims
 // <plan>.applied with CreateNew so a plan runs at most once.
 //
 // This is a guardrail against unapproved batch edits, not a security boundary: any program running
@@ -82,9 +82,12 @@ internal static class Approval {
         if(DateTime.UtcNow>expiresUtc)Fail("Plan expired at "+expiresUtc.ToString("u")+". Create a new plan.");
     }
     // Shows the plan summary and asks the person to type the digest prefix.
-    public static int Approve(string plan,string summary,DateTime expiresUtc){
+    // With chatCode: the person approved this plan in a conversation with the agent, which records it by
+    // passing the digest prefix it showed them. The approval binds these bytes and is spent by one apply.
+    public static int Approve(string plan,string summary,DateTime expiresUtc,string chatCode=null){
         plan=Path.GetFullPath(plan);
         if(!File.Exists(plan))Fail("Plan not found: "+plan);
+        if(chatCode!=null)return ApproveFromChat(plan,expiresUtc,chatCode);
         if(Console.IsInputRedirected||Console.IsOutputRedirected)
             Fail("approve must be run by a person in an interactive terminal (stdin and stdout not redirected).");
         CheckFresh(plan,expiresUtc);
@@ -107,6 +110,18 @@ internal static class Approval {
         WriteAtomic(plan+ApprovedSuffix,"{\"digest\":"+Escape(digest)+",\"approved_at\":"+Escape(DateTime.UtcNow.ToString("o"))+
             ",\"user\":"+Escape(Environment.UserName)+",\"machine\":"+Escape(Environment.MachineName)+"}");
         Console.WriteLine("已批准。执行: apply "+Path.GetFileName(plan));
+        return 0;
+    }
+    static int ApproveFromChat(string plan,DateTime expiresUtc,string chatCode){
+        CheckFresh(plan,expiresUtc);
+        string digest=HashFile(plan);
+        if(!String.Equals(chatCode.Trim(),digest.Substring(0,CodeLength),StringComparison.OrdinalIgnoreCase))
+            Fail("Code does not match this plan's digest prefix. Nothing approved.");
+        string result="{\"plan\":"+Escape(plan)+",\"sha256\":"+Escape(digest)+",\"status\":\"approved\",\"via\":\"chat\"}";
+        if(ApprovedDigest(plan)==digest){Console.WriteLine(result);return 0;}
+        WriteAtomic(plan+ApprovedSuffix,"{\"digest\":"+Escape(digest)+",\"approved_at\":"+Escape(DateTime.UtcNow.ToString("o"))+
+            ",\"user\":"+Escape(Environment.UserName)+",\"machine\":"+Escape(Environment.MachineName)+",\"via\":\"chat\"}");
+        Console.WriteLine(result);
         return 0;
     }
     // Verifies approval and claims the plan for one run. Returns the digest.

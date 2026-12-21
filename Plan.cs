@@ -10,11 +10,13 @@ using System.Text;
 //   iedt batch SRC OUT --format jpg --set ... --plan PLAN.json   preview, record inputs, write the plan
 //   iedt approve PLAN.json                                       a person confirms in a terminal
 //   iedt apply PLAN.json                                         runs the recorded command once with --apply
+// Plans entirely inside a folder registered with `iedt trust` skip approve (Trust.cs).
 // Without a plan, --apply on these commands needs an interactive console or IEDT_DIRECT_APPLY=1.
 partial class Iedt {
  const string DirectApplyVariable="IEDT_DIRECT_APPLY";
  static readonly string[] plannable={"export","preset","batch"};
  static string appliedPlan;
+ static List<string> newTargets=new List<string>();
 
  static string[] Positionals(string[] argv){
   var list=new List<string>();
@@ -95,10 +97,15 @@ partial class Iedt {
  // Handles approve, apply and --plan, and the direct --apply gate. Returns an exit code when finished,
  // or null to continue with (possibly rewritten) args.
  static int? Plans(ref string[] args){
+  if(args.Length>0&&args[0]=="trust")return TrustCommand(args);
   if(args.Length>0&&args[0]=="approve"){
-   Check(args.Length==2,"Use: iedt approve PLAN.json");
+   Check(args.Length==2||(args.Length==4&&args[2]=="--code"),"Use: iedt approve PLAN.json [--code DIGEST6]");
    var plan=LoadPlan(args[1]);
-   return Approval.Approve(Full(args[1]),Summary(plan),Expires(plan));
+   return Approval.Approve(Full(args[1]),Summary(plan),Expires(plan),args.Length==4?args[3]:null);
+  }
+  if(args.Length>0&&args[0]=="rollback"){
+   Check(args.Length==2||(args.Length==3&&args[2]=="--apply"),"Use: iedt rollback PLAN.json [--apply]");
+   return RollbackPlan(Full(args[1]),args.Length==3);
   }
   if(args.Length>0&&args[0]=="apply"){
    Check(args.Length==2,"Use: iedt apply PLAN.json");
@@ -107,8 +114,11 @@ partial class Iedt {
    var argv=PlanArgv(plan);
    Environment.CurrentDirectory=(string)plan["cwd"];
    CheckDrift(plan);
+   ApproveTrusted(path,plan);
+   var targets=PlanTargets(plan);
    Approval.Claim(path,Expires(plan));
    appliedPlan=path;
+   newTargets=targets.Where(x=>!File.Exists(x)).ToList();
    args=argv.Concat(new[]{"--apply"}).ToArray();
    return null;
   }
@@ -138,9 +148,11 @@ partial class Iedt {
     {"cwd",Environment.CurrentDirectory},{"argv",argv},{"preview",preview}};
    foreach(var kv in state)doc[kv.Key]=kv.Value;
    string digest=Approval.WritePlan(path,json.Serialize(doc));
-   Print(new {plan=path,sha256=digest,code=digest.Substring(0,Approval.CodeLength),status="pending",
+   string refusal=TrustRefusal(path,LoadPlan(path));
+   Print(new {plan=path,sha256=digest,code=digest.Substring(0,Approval.CodeLength),status=refusal==null?"trusted":"pending",
     inputs=((Array)state["inputs"]).Length,outputs=preview.ContainsKey("outputs")?preview["outputs"]:null,
-    next="A person runs: iedt approve "+QuoteArg(path)+" ; then: iedt apply "+QuoteArg(path)});
+    next=refusal==null?"Inside the trusted folder; no approval needed: iedt apply "+QuoteArg(path)
+     :"A person runs: iedt approve "+QuoteArg(path)+" ; then: iedt apply "+QuoteArg(path)});
    return 0;
   }
   string cmd=Command(args);
@@ -153,8 +165,59 @@ partial class Iedt {
   try{
    Approval.WriteReceipt(appliedPlan,json.Serialize(new Dictionary<string,object>{
     {"status",code==0?"applied":"failed"},{"exit_code",code},{"digest",Approval.HashFile(appliedPlan)},
-    {"finished",DateTime.UtcNow.ToString("o")}}));
+    {"finished",DateTime.UtcNow.ToString("o")},
+    {"created",newTargets.Where(File.Exists).Select(x=>new Dictionary<string,object>{{"path",x},{"sha256",HashFile(x)}}).ToArray()}}));
   }catch(Exception e){Console.Error.WriteLine("iedt-plan receipt not written: "+e.Message);}
   return code;
+ }
+}
+
+// Undo for an applied plan: IEDT never edits its inputs, so undo means removing the files the run created.
+// The receipt lists them with their hashes; files changed since are left alone. Files go to the Recycle Bin.
+partial class Iedt {
+ // Files a plan may create: its planned outputs, plus the batch journal.
+ static List<string> PlanTargets(Dictionary<string,object> plan){
+  var list=new List<string>();
+  string cwd=(string)plan["cwd"];
+  var preview=plan["preview"] as Dictionary<string,object>;
+  if(preview!=null&&preview.ContainsKey("outputs"))list.AddRange(((IEnumerable)preview["outputs"]).Cast<object>().Select(x=>Full(Path.Combine(cwd,(string)x))));
+  var p=Positionals(PlanArgv(plan));
+  if(p[0]=="batch"&&p.Length>=3)list.Add(BatchPath(Full(Path.Combine(cwd,p[2]))));
+  return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+ }
+ [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+ struct ShFileOp{public IntPtr hwnd;public uint func;public string from;public string to;public ushort flags;public bool aborted;public IntPtr mappings;public string title;}
+ [System.Runtime.InteropServices.DllImport("shell32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+ static extern int SHFileOperation(ref ShFileOp op);
+ static void Recycle(string path){
+  // FO_DELETE with FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT: no UI, to the Recycle Bin.
+  var op=new ShFileOp{func=3,from=path+"\0\0",flags=0x0040|0x0010|0x0400|0x0004};
+  int r=SHFileOperation(ref op);
+  Check(r==0&&!op.aborted&&!File.Exists(path),"Could not move to Recycle Bin (code "+r+"): "+path);
+ }
+ static int RollbackPlan(string path,bool apply){
+  LoadPlan(path);
+  var receipt=json.DeserializeObject(Approval.ReadReceipt(path)) as Dictionary<string,object>;
+  Check(receipt!=null&&receipt.ContainsKey("created"),"Receipt has no list of created files (applied before rollback support, or still running).");
+  var items=((IEnumerable)receipt["created"]).Cast<Dictionary<string,object>>().Select(x=>new{path=(string)x["path"],sha256=(string)x["sha256"]}).ToList();
+  var state=items.Select(x=>new{x.path,x.sha256,state=!File.Exists(x.path)?"missing":HashFile(x.path)==x.sha256?"remove":"changed"}).ToList();
+  if(!apply){
+   Print(new{preview=true,plan=path,remove=state.Where(x=>x.state=="remove").Select(x=>x.path).ToArray(),
+    changed=state.Where(x=>x.state=="changed").Select(x=>x.path).ToArray(),missing=state.Where(x=>x.state=="missing").Select(x=>x.path).ToArray(),
+    next="iedt rollback "+QuoteArg(path)+" --apply"});
+   return 0;
+  }
+  Approval.ClaimRollback(path,"{\"status\":\"running\"}");
+  var removed=new List<string>();var failed=new List<string>();
+  foreach(var x in state.Where(x=>x.state=="remove")){
+   try{Recycle(x.path);removed.Add(x.path);}catch(Exception e){failed.Add(x.path+": "+e.Message);}
+  }
+  var result=new Dictionary<string,object>{{"status",failed.Count==0?"rolled-back":"partial"},{"finished",DateTime.UtcNow.ToString("o")},
+   {"recycled",removed.ToArray()},{"changed",state.Where(x=>x.state=="changed").Select(x=>x.path).ToArray()},
+   {"missing",state.Where(x=>x.state=="missing").Select(x=>x.path).ToArray()},{"failed",failed.ToArray()}};
+  Approval.WriteRollback(path,json.Serialize(result));
+  result["plan"]=path;
+  Print(result);
+  return failed.Count==0?0:1;
  }
 }
