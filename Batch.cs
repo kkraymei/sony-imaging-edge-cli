@@ -119,7 +119,8 @@ partial class Iedt {
   Check(!resume||apply,"--resume requires --apply");
   Check(!reuse||jpeg&&format=="jpg","--reuse requires --input jpeg and --format jpg");
   Check(!strictLook||look!=null,"--strict-look requires --set look=...");
-  lookOptional=!jpeg&&!strictLook;
+  // A template carries its own ColorModeByNum, so skipping the look would load that value unverified.
+  lookOptional=!jpeg&&!strictLook&&template==null;
   Check(File.Exists(edit),"Missing Sony Edit");
   string source=Full(sourceArg),output=Full(outArg);
   Check(Directory.Exists(source),"Batch source directory not found: "+source);
