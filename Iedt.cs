@@ -1,0 +1,401 @@
+using System;
+using System.Linq;
+using System.IO;
+using System.Diagnostics;
+using System.Text;
+using System.Threading;
+using System.Drawing;
+using System.Web.Script.Serialization;
+
+partial class Iedt {
+ static string home=AppDomain.CurrentDomain.BaseDirectory;
+ static string edit=Environment.GetEnvironmentVariable("IEDT_EDIT") ??
+   DriveInfo.GetDrives().Where(d=>d.DriveType==DriveType.Fixed).Select(d=>Path.Combine(d.Name,@"Program Files\Sony\Imaging Edge\Edit.exe")).FirstOrDefault(File.Exists);
+ static string adobe=Environment.GetEnvironmentVariable("IEDT_ADOBE") ?? Path.GetFullPath(Path.Combine(home,@"..\AdobeCLI\adobe.exe"));
+ static JavaScriptSerializer json=new JavaScriptSerializer{MaxJsonLength=int.MaxValue};
+ static void Print(object o){Console.WriteLine(json.Serialize(o));}
+ sealed class PhaseTimer {
+  public static readonly bool enabled=!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("IEDT_TIMING"))&&Environment.GetEnvironmentVariable("IEDT_TIMING")!="0";
+  readonly Stopwatch total=Stopwatch.StartNew(),lap=Stopwatch.StartNew();
+  readonly System.Collections.Generic.List<object> phases=new System.Collections.Generic.List<object>();
+  public void Mark(string name){if(!enabled)return;phases.Add(new {name,ms=Math.Round(lap.Elapsed.TotalMilliseconds,1)});lap.Restart();}
+  public void Emit(string command,int pid,bool ok,string error=null){
+   if(!enabled)return;total.Stop();
+   Console.Error.WriteLine("iedt-timing "+json.Serialize(new {command,pid,ok,totalMs=Math.Round(total.Elapsed.TotalMilliseconds,1),phases,error}));
+  }
+ }
+ static void Check(bool ok,string why){if(!ok)throw new Exception(why);}
+ static string Full(string s){return Path.GetFullPath(s);}
+ static string Quote(string s){Check(!s.Contains("\""),"Invalid argument");return "\""+s+"\"";}
+ static void VerifyRotation(string input,string output,int degrees){
+  int[] turns={1,6,3,8};
+  int source;
+  if(IsJpeg(input))using(var before=Image.FromFile(input))source=Orientation(before);
+  else source=TiffOrientation(input);
+  using(var after=Image.FromFile(output)){
+   int start=Array.IndexOf(turns,source);
+   Check(start>=0 && Orientation(after)==turns[(start+degrees/90)%4],"EXIF rotation mismatch: source "+source+", output "+Orientation(after));
+  }
+ }
+ // ARW is TIFF-structured; Orientation (0112h) lives in IFD0. Missing tag means 1.
+ static int TiffOrientation(string path){
+  using(var f=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read))using(var r=new BinaryReader(f)){
+   var order=r.ReadUInt16();Check(order==0x4949||order==0x4D4D,"Not a TIFF-based RAW");
+   bool big=order==0x4D4D;
+   Func<int,byte[]> read=n=>{var b=r.ReadBytes(n);Check(b.Length==n,"Truncated RAW header");if(big)Array.Reverse(b);return b;};
+   Check(BitConverter.ToUInt16(read(2),0)==42,"Not a TIFF-based RAW");
+   f.Position=BitConverter.ToUInt32(read(4),0);
+   int count=BitConverter.ToUInt16(read(2),0);
+   Check(count<4096,"Invalid RAW IFD");
+   for(int i=0;i<count;i++){
+    int tag=BitConverter.ToUInt16(read(2),0),type=BitConverter.ToUInt16(read(2),0);read(4);
+    var value=read(4);
+    if(tag!=274)continue;
+    Check(type==3,"Unexpected RAW orientation type");
+    // A SHORT is left-justified in the 4-byte value field.
+    int o=big?(value[2]<<8|value[3]):(value[0]|value[1]<<8);
+    return o>=1&&o<=8?o:1;
+   }
+   return 1;
+  }
+ }
+ static int Orientation(Image im){return im.PropertyIdList.Contains(274)?BitConverter.ToUInt16(im.GetPropertyItem(274).Value,0):1;}
+ static object Inspect(string path,int bits=0,bool shareRead=false){
+  using(var f=File.Open(path,FileMode.Open,FileAccess.Read,shareRead?FileShare.Read:FileShare.None))
+  using(var im=Image.FromStream(f,false,true)){
+   bool tif=im.RawFormat.Guid==System.Drawing.Imaging.ImageFormat.Tiff.Guid;
+   int depth=tif?BitConverter.ToUInt16(im.GetPropertyItem(258).Value,0):8;
+   Check(bits==0 || (depth==bits && (bits==16?tif:im.RawFormat.Guid==System.Drawing.Imaging.ImageFormat.Jpeg.Guid)),"Unexpected image format or depth");
+   int orientation=Orientation(im);
+   bool swap=orientation>=5&&orientation<=8;
+   return new {path,im.Width,im.Height,orientation,displayWidth=swap?im.Height:im.Width,displayHeight=swap?im.Width:im.Height,depth,bytes=f.Length};
+  }
+ }
+ static IntPtr Wait(Func<IntPtr> fn,string step,int seconds=40){
+  var t=Stopwatch.StartNew();
+  do {var h=fn();if(h!=IntPtr.Zero)return h;Thread.Sleep(180);}while(t.Elapsed.TotalSeconds<seconds);
+  throw new Exception("Timeout: "+step);
+ }
+ sealed class EditSession {
+  public Process Process;
+  public int Pid;
+  public IntPtr Main;
+  public bool Alive {
+   get{
+    try{if(Process==null||Main==IntPtr.Zero)return false;Process.Refresh();return !Process.HasExited;}catch{return false;}
+   }
+  }
+  public void Attach(Process process,IntPtr main){Process=process;Pid=process.Id;Main=main;}
+  public void Clear(){Process=null;Pid=0;Main=IntPtr.Zero;}
+  public void Close(){
+   var process=Process;var main=Main;Process=null;Pid=0;Main=IntPtr.Zero;
+   if(process==null)return;
+   try{
+    if(!process.HasExited){
+     if(main!=IntPtr.Zero)Win.PostMessage(main,16,IntPtr.Zero,IntPtr.Zero);
+     if(!process.WaitForExit(5000)){
+      try{if(!process.HasExited)process.Kill();}catch{}
+      try{process.WaitForExit(5000);}catch{}
+     }
+    }
+   }catch{}finally{process.Dispose();}
+  }
+ }
+ static IntPtr Find(int pid,IntPtr parent,int id,string cls){
+  return Win.Windows(pid,parent).FirstOrDefault(h=>Win.GetDlgCtrlID(h)==id && Win.Text(h,true)==cls);
+ }
+ static int Send(IntPtr h,int m,int w=0){Check(h!=IntPtr.Zero,"Missing control");return Msg.Send(h,m,w,IntPtr.Zero);}
+ static void SelectItem(IntPtr combo,IntPtr parent,int id,int index,string expected){
+  Check(Send(combo,329,index)>=0 && Send(combo,329,index)<512,"Invalid list");
+  var b=new StringBuilder(512);
+  Msg.Read(combo,328,index,b);
+  Check(b.ToString().IndexOf(expected,StringComparison.OrdinalIgnoreCase)>=0,"Unexpected option "+b);
+  Check(Send(combo,334,index)==index,"Selection failed");
+  Msg.Send(parent,273,9*65536+id,combo); Msg.Send(parent,273,65536+id,combo); Msg.Send(parent,273,8*65536+id,combo);
+ }
+ static Mutex AcquireGate(string name,string resource){
+  int timeout=3600000,value;
+  var custom=Environment.GetEnvironmentVariable("IEDT_QUEUE_TIMEOUT_MS");
+  if(custom!=null&&int.TryParse(custom,out value)&&value>=0&&value<=86400000)timeout=value;
+  var mutex=new Mutex(false,name);
+  bool acquired;
+  try{acquired=mutex.WaitOne(timeout);}catch(AbandonedMutexException){acquired=true;}
+  if(acquired)return mutex;
+  mutex.Dispose();
+  throw new Exception(timeout==0?"Busy":"Busy: timed out after "+timeout+" ms waiting for "+resource);
+ }
+ static Mutex AcquireExport(){return AcquireGate("Local\\IEDTExport","another IEDT export");}
+ static void Export(string input,string output){
+  using(var mutex=AcquireExport()){
+   try{RunEdit(input,output);}finally{mutex.ReleaseMutex();}
+  }
+ }
+ static readonly string[] jpegKeys={"CentralRadius","CentralStrength","PeripheralStrength"};
+ static void ValidateJpeg(string path){
+  Check(template==null && nr.Count==0 && expected.Keys.All(k=>jpegKeys.Contains(k)||geometry.Contains(k)||displays.Contains(k)),
+   "Unsupported JPEG setting. Creative Look, NR, sharpening and XML require ARW.");
+  ValidateGeometry(); Inspect(path,8,true);
+ }
+ static object JpegSettings(int pid,IntPtr main){
+  var raw=new System.Collections.Generic.Dictionary<string,int>();
+  for(int i=0;i<jpegKeys.Length;i++){
+   int id=1919+i,value;
+   var h=Find(pid,main,id,"msctls_trackbar32");
+   Check(h!=IntPtr.Zero && Win.IsWindowVisible(h) && Msg.IsWindowEnabled(h),"JPEG slider unavailable "+id);
+   if(expected.TryGetValue(jpegKeys[i],out value))Slide(pid,main,id,value);
+  }
+  for(int i=0;i<jpegKeys.Length;i++){
+   string key=jpegKeys[i];
+   raw[key]=Send(Find(pid,main,1919+i,"msctls_trackbar32"),1024);
+   Check(!expected.ContainsKey(key)||expected[key]==raw[key],"JPEG slider mismatch "+key);
+  }
+  JpegCurves(pid,main);
+  Geometry(pid,main);
+  var flags=DisplaySettings(pid,main);
+  return new {source="JPEG",raw,curves,rotation=Option("rotate"),tiltTenths=Option("tilt"),width=Option("crop-width"),height=Option("crop-height"),display=new {highlights=flags[0],shadows=flags[1],gamut=flags[2]}};
+ }
+ static bool IsJpeg(string path){return new[]{".jpg",".jpeg"}.Contains(Path.GetExtension(path).ToLowerInvariant());}
+ static void RunEdit(string input,string output){RunEdit(input,output,null);}
+ // Errors that another attempt cannot fix. Everything else (Sony UI timing) gets IEDT_RETRIES more attempts.
+ static readonly string[] permanent={"Please close Sony Edit first","Select a local output folder","Unsupported Edit menu","Look unavailable on this RAW","Unexpected folder"};
+ static void RunEdit(string input,string output,EditSession session){
+  int retries=1,value;
+  var custom=Environment.GetEnvironmentVariable("IEDT_RETRIES");
+  if(custom!=null&&int.TryParse(custom,out value)&&value>=0&&value<=3)retries=value;
+  for(int attempt=0;;attempt++){
+   try{settings=null;RunEditOnce(input,output,session);return;}
+   catch(Exception e){
+    bool written=output!=null&&File.Exists(output)||preset!=null&&File.Exists(preset);
+    if(attempt>=retries||written||permanent.Any(p=>e.Message.StartsWith(p)))throw;
+    Console.Error.WriteLine("iedt-retry "+json.Serialize(new {input=Path.GetFileName(input),attempt=attempt+1,error=e.Message}));
+   }
+  }
+ }
+ // Remove what this attempt created: the input copy, Sony settings files and an unfinished export.
+ static void CleanupAttempt(string dir,string tmp){
+  if(Truthy("IEDT_KEEP_TEMP"))return;
+  for(int i=0;i<20;i++){
+   try{
+    if(File.Exists(tmp)){File.SetAttributes(tmp,FileAttributes.Normal);File.Delete(tmp);}
+    if(Directory.Exists(dir)){
+     foreach(var f in Directory.GetFiles(dir)){File.SetAttributes(f,FileAttributes.Normal);File.Delete(f);}
+     if(!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir);
+    }
+    return;
+   }catch(IOException){Thread.Sleep(250);}catch(UnauthorizedAccessException){Thread.Sleep(250);}
+  }
+ }
+ static void RunEditOnce(string input,string output,EditSession session){
+  var timer=new PhaseTimer();
+  var running=Process.GetProcessesByName("Edit");
+  bool allowed=running.Length==0||(session!=null&&session.Alive&&running.Length==1&&running[0].Id==session.Pid);
+  foreach(var x in running)x.Dispose();
+  Check(allowed,"Please close Sony Edit first");
+  bool reading=output==null||preset!=null; if(output==null)output=Path.Combine(Path.GetTempPath(),"read.jpg"); bool tif=Path.GetExtension(output).StartsWith(".t",StringComparison.OrdinalIgnoreCase);
+  string dir=Path.Combine(Path.GetDirectoryName(output),"iedt-"+Guid.NewGuid().ToString("N"));
+  Directory.CreateDirectory(dir);
+  bool jpeg=IsJpeg(input); string name=jpeg?"source.JPG":"source.ARW";
+  string raw=Path.Combine(dir,name);
+  string config=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),@"Sony Corporation\Imaging Edge\Edit\config.xml");
+  string dest=dir;
+  if(File.Exists(config)){
+   var doc=new System.Xml.XmlDocument{XmlResolver=null};doc.Load(config);
+   var path=doc.SelectSingleNode("//key[.='ExportParameters']/following-sibling::dict[1]/key[.='Path']/following-sibling::string[1]");
+   if(path!=null && Directory.Exists(path.InnerText))dest=path.InnerText.TrimEnd('\\');
+  }
+  string tmp=Path.Combine(dest,Path.GetFileName(dir)+(tif?".tif":".jpg"));
+  Check(Path.IsPathRooted(dest) && !dest.StartsWith(@"\\") && new DriveInfo(Path.GetPathRoot(dest)).DriveType==DriveType.Fixed,"Select a local output folder in Edit");
+  File.Copy(input,raw);
+  if(jpeg)NormalizeMirroredJpeg(raw);
+  timer.Mark("prepare");
+  Process p=null,stub=null;int pid=0;
+  try {
+   if(session!=null&&session.Alive){
+    p=session.Process;pid=p.Id;
+    stub=Process.Start(new ProcessStartInfo(edit,Quote(raw)){UseShellExecute=false,WorkingDirectory=home,WindowStyle=ProcessWindowStyle.Hidden});
+   }else{
+    p=Process.Start(new ProcessStartInfo(edit,Quote(raw)){UseShellExecute=false,WorkingDirectory=home,WindowStyle=ProcessWindowStyle.Hidden});
+    pid=p.Id;BindToJob(p);
+   }
+   var main=Wait(()=>Win.Windows(pid).FirstOrDefault(h=>Win.Text(h)=="Edit" && Win.GetMenu(h)!=IntPtr.Zero && Win.Windows(pid,h).Any(k=>Win.Text(k).IndexOf(name,StringComparison.OrdinalIgnoreCase)>=0)),"load "+name);
+   if(session!=null)session.Attach(p,main);
+   var menu=Win.GetSubMenu(Win.GetMenu(main),0);
+   Check(Enumerable.Range(0,Win.GetMenuItemCount(menu)).Any(i=>Win.GetMenuItemID(menu,i)==41217),"Unsupported Edit menu");
+   timer.Mark("launch");
+   if(jpeg){
+   bool noticeDismissed=false;
+   var noticeDeadline=DateTime.UtcNow.AddSeconds(15);
+   var quietSince=DateTime.UtcNow;
+   while(DateTime.UtcNow<noticeDeadline){
+    bool visibleNotice=false;
+    foreach(var d in Win.Windows(pid)){
+     if(!Win.IsWindowVisible(d)||Win.Text(d)!="Imaging Edge Desktop")continue;
+     var label=Find(pid,d,2116,"Static");
+     if(label!=IntPtr.Zero&&Win.Text(label).Contains("仅以下功能可用于 JPEG")){
+      visibleNotice=true;
+      if(!noticeDismissed){Press(Find(pid,d,1,"Button"));noticeDismissed=true;}
+     }
+    }
+    if(!visibleNotice&&Msg.IsWindowEnabled(main)&&(noticeDismissed||(DateTime.UtcNow-quietSince).TotalSeconds>=2.5))break;
+    if(!Msg.IsWindowEnabled(main))quietSince=DateTime.UtcNow;
+    Thread.Sleep(100);
+   }
+   Check(Msg.IsWindowEnabled(main),"JPEG notice");
+   }
+   timer.Mark("settle");
+   if(jpeg)settings=JpegSettings(pid,main);
+   else if(reading||advanced||expected.Count>0){Prepare(pid,main,dir);Geometry(pid,main);settings=ReadSettings(pid,main,dir);}
+   if(jpeg&&jpegKeys.Any(expected.ContainsKey)){
+    Wait(()=>Msg.IsWindowEnabled(main)?main:IntPtr.Zero,"JPEG adjustment",10);
+    Thread.Sleep(300);
+   }
+   timer.Mark("tune");
+   if(!reading){
+   WaitQuiet(pid,main);
+   timer.Mark("quiet");
+   var dlg=OpenSaveDialog(pid,main,jpeg?57604:41217);
+   timer.Mark("saveOpen");
+   Func<int,string,IntPtr> ctrl=(id,c)=>Find(pid,dlg,id,c);
+   var folder=new StringBuilder(512);
+   Wait(()=>{
+    var fmt=ctrl(1136,"ComboBox");var filename=ctrl(1148,"Edit");var save=ctrl(1,"Button");
+    folder.Clear();
+    if(fmt==IntPtr.Zero||filename==IntPtr.Zero||save==IntPtr.Zero||!Msg.IsWindowEnabled(fmt)||!Msg.IsWindowEnabled(filename)||!Msg.IsWindowEnabled(save))return IntPtr.Zero;
+    int count=Msg.Send(fmt,326,0,IntPtr.Zero),selected=Msg.Send(fmt,327,0,IntPtr.Zero);
+    if(count<=0||selected<0||selected>=count)return IntPtr.Zero;
+    return Msg.Read(ctrl(1137,"ComboBox"),13,512,folder)>0&&folder.ToString()==Path.GetFileName(dest)?dlg:IntPtr.Zero;
+   },"read folder",10);
+   Check(folder.ToString()==Path.GetFileName(dest),"Unexpected folder: "+folder+" expected "+dest);
+   var formatBox=ctrl(1136,"ComboBox");
+   SelectItem(formatBox,dlg,1136,tif?1:0,tif?"TIF":"JPG");
+   Wait(()=>Msg.Send(formatBox,327,0,IntPtr.Zero)==(tif?1:0)?formatBox:IntPtr.Zero,"select format",5);
+   if(tif){
+    var radio=ctrl(1700,"Button");
+    Wait(()=>radio!=IntPtr.Zero&&Msg.IsWindowEnabled(radio)?radio:IntPtr.Zero,"16 bit option",8);
+    Send(radio,245);Wait(()=>Send(radio,240)==1?radio:IntPtr.Zero,"16 bit",5);
+   }else{
+    var backup=ctrl(1701,"Button");if(backup!=IntPtr.Zero&&Msg.IsWindowEnabled(backup))Send(backup,245);
+    var q=ctrl(1312,"ComboBox");
+    Wait(()=>q!=IntPtr.Zero&&Msg.IsWindowEnabled(q)&&Msg.Send(q,326,0,IntPtr.Zero)==4?q:IntPtr.Zero,"JPEG quality list",8);
+    Check(Send(q,334,3)==3,"JPEG quality failed");
+    Wait(()=>Msg.Send(q,327,0,IntPtr.Zero)==3?q:IntPtr.Zero,"JPEG quality",5);
+    Msg.Send(Win.Windows(pid,dlg).First(h=>Win.Text(h,true)=="#32770" && Find(pid,h,1312,"ComboBox")==q),273,65536+1312,q);
+   }
+   Check(Msg.Write(ctrl(1148,"Edit"),12,0,Path.GetFileName(tmp))==1,"Filename failed");
+   Win.PostMessage(ctrl(1,"Button"),245,IntPtr.Zero,IntPtr.Zero);
+   timer.Mark("saveFill");
+   Wait(()=>{
+    if(p.HasExited)throw new Exception("Edit exited during render");
+    if(File.Exists(tmp) && !Win.Windows(pid).Contains(dlg)){
+     try{using(var f=File.Open(tmp,FileMode.Open,FileAccess.Read,FileShare.None))if(f.Length>1024)return main;}catch(IOException){}
+    }
+    return IntPtr.Zero;
+   },"render",180);
+   InspectSettled(tmp,tif?16:8);
+   if(Option("rotate")!=0)VerifyRotation(raw,tmp,Option("rotate"));
+   if(Option("crop-width")>0)using(var im=Image.FromFile(tmp)){
+    bool swap=Orientation(im)>=5&&Orientation(im)<=8;
+    Check((swap?im.Height:im.Width)==Option("crop-width")&&(swap?im.Width:im.Height)==Option("crop-height"),"Rendered crop mismatch");
+   }
+   timer.Mark("render");
+   if(!jpeg)File.Move(tmp,output);
+   }
+   if(session!=null){
+    CloseDocument(pid,main,name,Path.GetFileName(tmp));
+    if(jpeg&&!reading)File.Move(tmp,output);
+    Exception locked=null;
+    for(int i=0;i<50;i++){
+     try{File.SetAttributes(raw,FileAttributes.Normal);File.Delete(raw);locked=null;break;}catch(IOException e){locked=e;Thread.Sleep(100);}
+    }
+    if(locked!=null)throw new IOException("Edit still holds the temporary copy",locked);
+    if(!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir);
+    if(!session.Alive)throw new Exception("Edit exited after closing document");
+   }else{
+    CloseCopy(pid,main,name,Path.GetFileName(tmp));
+    if(p.WaitForExit(10000)){
+     if(jpeg&&!reading)File.Move(tmp,output);
+     File.SetAttributes(raw,FileAttributes.Normal);File.Delete(raw);
+     if(!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir);
+    }else throw new Exception("Edit did not close");
+   }
+   timer.Mark("close");timer.Emit(jpeg?"jpeg":"arw",pid,true);
+  }catch(Exception e){
+   if(stub!=null)try{if(!stub.HasExited){stub.Kill();stub.WaitForExit(5000);}}catch{}
+   if(p!=null)try{if(!p.HasExited){p.Kill();p.WaitForExit(5000);}}catch{}
+   if(session!=null){session.Clear();if(p!=null)try{p.Dispose();}catch{}} 
+   timer.Emit(jpeg?"jpeg":"arw",pid,false,e.Message);
+   CleanupAttempt(dir,tmp);
+   throw new Exception(e.Message+" | Edit PID "+pid+(Directory.Exists(dir)?" | "+dir:""));
+  }finally{if(stub!=null)try{stub.Dispose();}catch{}}
+ }
+ static int Flow(string plan,string file,bool apply){
+  Check(File.Exists(adobe)&&File.Exists(plan)&&File.Exists(file),"Missing Adobe CLI, plan or input");
+  var info=new ProcessStartInfo(adobe,"flow "+Quote(plan)+" --set "+Quote("input="+file)+(apply?" --apply":"")){UseShellExecute=false};
+  using(var p=Process.Start(info)){p.WaitForExit();return p.ExitCode;}
+ }
+  const string usage="iedt status | preset ARW OUT.xml [--preset FILE] [--set key=value]... [--apply] | read ARW|JPEG [--preset FILE] [--set key=value]... | inspect IMAGE | open ARW|JPEG [--apply] | export ARW|JPEG OUT.jpg|OUT.tif [--preset FILE] [--set key=value]... [--flow PLAN] [--apply] | batch SRC OUT [--input jpeg] --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--resume] [--apply] | flow PLAN IMAGE [--apply] | approve PLAN.json | apply PLAN.json  (read, export, preset and batch accept --silent; export, preset and batch accept --plan PLAN.json, and --apply from a non-interactive caller needs an approved plan)";
+ static int Main(string[] args){
+  Console.OutputEncoding=new UTF8Encoding(false);
+  try{
+   var planned=Plans(ref args); if(planned!=null)return planned.Value;
+   var silent=Silent(ref args); if(silent!=null)return FinishPlan(silent.Value);
+   return FinishPlan(Run(args));
+  }catch(Exception e){Print(new {error=e.Message});return FinishPlan(2);}
+ }
+ static int Run(string[] args){
+  try{
+   args=Parse(args); bool apply=args.Contains("--apply");
+   Check(args.Count(x=>x=="--apply")<=1,"Duplicate --apply"); var a=args.Where(x=>x!="--apply").ToArray();
+   if(a.Length==0||a[0]=="--help"){Console.WriteLine(usage);return 0;}
+   Check(!displays.Any(expected.ContainsKey)||(a[0]=="read"&&a.Length==2&&IsJpeg(a[1])),"Display controls require JPEG read");
+   if(a[0]=="status" && a.Length==1){Print(new {edit,version=File.Exists(edit)?FileVersionInfo.GetVersionInfo(edit).FileVersion:null,adobe,flow=File.Exists(adobe),busy=Process.GetProcessesByName("Edit").Length>0});return 0;}
+   if(a[0]=="inspect"&&a.Length==2){Print(Inspect(Full(a[1])));return 0;}
+   if(a[0]=="batch")return Batch(a,apply);
+   if(a[0]=="flow"&&a.Length==3)return Flow(Full(a[1]),Full(a[2]),apply);
+   Check((a[0]=="preset"&&a.Length==3)||((a[0]=="open"||a[0]=="read")&&a.Length==2)||(a[0]=="export"&&(a.Length==3||a.Length==5&&a[3]=="--flow")),usage);
+   string input=Full(a[1]);
+   Check(File.Exists(edit)&&File.Exists(input)&&(IsJpeg(input)||Path.GetExtension(input).ToLowerInvariant()==".arw"),"Missing Edit or ARW/JPEG");
+   if(!IsJpeg(input))RejectGeometry(a[0]=="preset");
+   if(IsJpeg(input)){Check(a[0]!="preset","JPEG XML preset unavailable");ValidateJpeg(input);}
+   if(a[0]=="open"){
+    if(apply)Process.Start(edit,Quote(input));
+    Print(new {preview=!apply,input});return 0;
+   }
+   if(a[0]=="read"){
+    Export(input,null);
+    if(!IsJpeg(input)&&geometry.Any(expected.ContainsKey))Print(new {input,settings,geometry=new {requested=true,rotation=Option("rotate"),tiltTenths=Option("tilt"),width=Option("crop-width"),height=Option("crop-height")}});
+    else Print(new {input,settings});
+    return 0;
+   }
+   string output=Full(a[2]),plan=a.Length==5?Full(a[4]):null;
+   if(IsJpeg(input))Check(IsJpeg(output),"Choose JPEG output for JPEG input");
+   if(a[0]=="preset")preset=output;
+   Check((preset!=null?Path.GetExtension(output).ToLowerInvariant()==".xml":new[]{".jpg",".jpeg",".tif",".tiff"}.Contains(Path.GetExtension(output).ToLowerInvariant()))&&!File.Exists(output)&&!Directory.Exists(output),"Choose a new JPEG/TIFF for export or XML for preset");
+   Check(plan==null||File.Exists(plan)&&File.Exists(adobe),"Missing flow plan or Adobe CLI");
+   if(!apply){Print(new {preview=true,input,output,outputs=new[]{output},plan,from,expected,curves,nr});return 0;}
+   Export(input,output);
+   if(preset!=null){Print(new {output,outputs=new[]{output},settings});return 0;}
+   if(plan!=null){Console.Error.WriteLine("Exported "+output);return Flow(plan,output,true);}
+   Print(new {output,outputs=new[]{output},image=Inspect(output),settings});return 0;
+  }catch(Exception e){Print(new {error=e.Message});return 2;}
+ }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

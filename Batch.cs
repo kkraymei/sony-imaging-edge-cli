@@ -1,0 +1,206 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+
+partial class Iedt {
+ public sealed class BatchItem {
+  public int Index {get;set;}
+  public string Input {get;set;}
+  public string Output {get;set;}
+  public string Status {get;set;}
+  public string Error {get;set;}
+  public string Sha256 {get;set;}
+  public long Bytes {get;set;}
+  public int Orientation {get;set;}
+  public int Width {get;set;}
+  public int Height {get;set;}
+  public int Depth {get;set;}
+ }
+ public sealed class BatchJournal {
+  public int Version {get;set;}
+  public string Fingerprint {get;set;}
+  public string Format {get;set;}
+  public string Source {get;set;}
+  public string Output {get;set;}
+  public bool Completed {get;set;}
+  public string Updated {get;set;}
+  public List<BatchItem> Items {get;set;}
+ }
+ static string Hex(byte[] bytes){return String.Concat(bytes.Select(b=>b.ToString("x2")));}
+ static string HashText(string value){using(var sha=SHA256.Create())return Hex(sha.ComputeHash(Encoding.UTF8.GetBytes(value)));}
+ static string HashFile(string path){
+  using(var sha=SHA256.Create())
+  using(var stream=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read))return Hex(sha.ComputeHash(stream));
+ }
+ static string BatchPath(string output){return Path.Combine(output,".iedt-batch.json");}
+ static void WriteBatchJournal(string path,BatchJournal journal){
+  journal.Updated=DateTime.UtcNow.ToString("o");
+  string text=json.Serialize(journal),tmp=path+".tmp";
+  using(var stream=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None,65536,FileOptions.WriteThrough)){
+   var bytes=new UTF8Encoding(false).GetBytes(text);stream.Write(bytes,0,bytes.Length);stream.Flush(true);
+  }
+  if(File.Exists(path))File.Replace(tmp,path,null,true);else File.Move(tmp,path);
+ }
+ static BatchJournal ReadBatchJournal(string path){
+  Check(new FileInfo(path).Length<16*1024*1024,"Batch journal is oversized");
+  var j=json.Deserialize<BatchJournal>(File.ReadAllText(path,Encoding.UTF8));
+  Check(j!=null&&j.Version==1&&j.Items!=null&&j.Items.Count>0,"Batch journal is invalid; preserve it for inspection");
+  return j;
+ }
+ static int BatchFailure(BatchJournal journal,string message){
+  Print(new {command="batch",preview=false,partial=true,error=message,outputs=journal==null?new string[0]:journal.Items.Where(x=>x.Status=="done").Select(x=>x.Output).ToArray(),items=journal==null?new object[0]:journal.Items.Select(ItemView).ToArray()});
+  return 2;
+ }
+ static object ItemView(BatchItem x){
+  if(x.Status=="done"&&x.Depth>0)return new {index=x.Index,input=x.Input,output=x.Output,status=x.Status,sha256=x.Sha256,bytes=x.Bytes,image=new {width=x.Width,height=x.Height,orientation=x.Orientation,displayWidth=x.Orientation>=5?x.Height:x.Width,displayHeight=x.Orientation>=5?x.Width:x.Height,depth=x.Depth,bytes=x.Bytes}};
+  if(x.Status=="done")return new {index=x.Index,input=x.Input,output=x.Output,status=x.Status,sha256=x.Sha256,bytes=x.Bytes};
+  return new {index=x.Index,input=x.Input,output=x.Output,status=x.Status,error=x.Error};
+ }
+ static void VerifyBatchOutput(BatchItem x,string format){
+  try{VerifyBatchOutputCore(x,format);}catch(Exception e){x.Status="failed";x.Error=e.Message;throw;}
+ }
+ static void VerifyBatchOutputCore(BatchItem x,string format){
+  Check(File.Exists(x.Output),"Committed batch output is missing: "+x.Output);
+  Check(HashFile(x.Output)==x.Sha256,"Committed batch output changed: "+x.Output);
+  if(format!="xml"){
+   Inspect(x.Output,format=="tif"?16:8);
+   using(var stream=File.OpenRead(x.Output))using(var image=Image.FromStream(stream,false,true))
+   {
+    x.Orientation=Orientation(image);
+    Check(image.Width==x.Width&&image.Height==x.Height&&(format=="tif"?16:8)==x.Depth,"Committed batch output metadata changed: "+x.Output);
+   }
+  }
+ }
+ static string BatchFingerprint(string format,string source,List<string> names,List<string> hashes,bool normalizeMirrored){
+  var s=new StringBuilder();
+  s.AppendLine("iedt-batch-v1");s.AppendLine(format);
+   if(normalizeMirrored)s.AppendLine("jpeg-normalize-mirrored-v1");
+  s.AppendLine(FileVersionInfo.GetVersionInfo(edit).FileVersion??"");
+  s.AppendLine(HashFile(edit));
+  s.AppendLine(template==null?"none":HashText(template.OuterXml));
+  foreach(var e in expected.OrderBy(e=>e.Key,StringComparer.Ordinal))s.AppendLine("set:"+e.Key+"="+e.Value.ToString(inv));
+  foreach(var e in curves.OrderBy(e=>e.Key,StringComparer.Ordinal)){
+   s.Append("curve:"+e.Key+"=");foreach(var pt in e.Value)s.Append(pt[0].ToString("F15",inv)+":"+pt[1].ToString("F15",inv)+",");s.AppendLine();
+  }
+  foreach(var e in nr.OrderBy(e=>e.Key,StringComparer.Ordinal))s.AppendLine("nr:"+e.Key+"="+e.Value.ToString(inv));
+  for(int i=0;i<names.Count;i++)s.AppendLine("input:"+names[i]+":"+hashes[i]);
+  return HashText(s.ToString());
+ }
+ static int Batch(string[] args,bool apply){
+  return BatchCore(args,apply);
+ }
+ static int BatchCore(string[] args,bool apply){
+  string format=null,sourceArg=null,outArg=null;bool resume=false,jpeg=false,reuse=false;
+  for(int i=1;i<args.Length;i++){
+   if(args[i]=="--format"){Check(format==null&&++i<args.Length,"Use --format jpg|tif|xml once");format=args[i].ToLowerInvariant();}
+   else if(args[i]=="--input"){Check(!jpeg&&++i<args.Length&&args[i]=="jpeg","Use --input jpeg once");jpeg=true;}
+   else if(args[i]=="--resume"){Check(!resume,"Duplicate --resume");resume=true;}
+   else if(args[i]=="--reuse"){Check(!reuse,"Duplicate --reuse");reuse=true;}
+   else if(args[i].StartsWith("--"))throw new Exception("Unknown batch option "+args[i]);
+   else if(sourceArg==null)sourceArg=args[i];
+   else if(outArg==null)outArg=args[i];
+   else throw new Exception("Too many batch arguments");
+  }
+  Check(sourceArg!=null&&outArg!=null&&format!=null,"Use: iedt batch SRC OUT --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--resume] [--apply]");
+  Check(new[]{ "jpg","tif","xml"}.Contains(format),"Batch format must be jpg, tif or xml");
+  Check(!resume||apply,"--resume requires --apply");
+  Check(!reuse||jpeg&&format=="jpg","--reuse requires --input jpeg and --format jpg");
+  Check(File.Exists(edit),"Missing Sony Edit");
+  string source=Full(sourceArg),output=Full(outArg);
+  Check(Directory.Exists(source),"Batch source directory not found: "+source);
+  Check(!File.Exists(output),"Batch destination is a file: "+output);
+  System.Threading.Mutex job=null,renderGate=null;EditSession editSession=null;
+  if(apply){try{job=AcquireGate("Local\\IEDTJob_"+HashText(output.ToLowerInvariant()),"another IEDT batch for this output");}catch(Exception e){return BatchFailure(null,e.Message);}}
+  try{
+  string ext="."+format;
+  var inputs=Directory.EnumerateFiles(source,"*",SearchOption.TopDirectoryOnly).Where(p=>jpeg?IsJpeg(p):String.Equals(Path.GetExtension(p),".ARW",StringComparison.OrdinalIgnoreCase)).OrderBy(p=>Path.GetFileName(p),StringComparer.OrdinalIgnoreCase).ThenBy(p=>Path.GetFileName(p),StringComparer.Ordinal).ToList();
+  Check(inputs.Count>0,"No "+(jpeg?"JPEG":"ARW")+" files in "+source);
+  if(!jpeg)RejectGeometry(format=="xml");
+  if(jpeg){
+   Check(format=="jpg","JPEG input requires --format jpg");
+   Check(!String.Equals(source.TrimEnd((char)92),output.TrimEnd((char)92),StringComparison.OrdinalIgnoreCase),"Choose a separate JPEG output directory");
+   foreach(var input in inputs)ValidateJpeg(input);
+  }
+  var outputs=inputs.Select(p=>Path.Combine(output,Path.GetFileNameWithoutExtension(p)+ext)).ToList();
+  Check(outputs.Distinct(StringComparer.OrdinalIgnoreCase).Count()==outputs.Count,"Batch output names collide: "+String.Join(", ",outputs.GroupBy(p=>p,StringComparer.OrdinalIgnoreCase).Where(g=>g.Count()>1).Select(g=>Path.GetFileName(g.Key))));
+  var hashes=inputs.Select(HashFile).ToList();
+  bool mirror=jpeg&&inputs.Any(NeedsMirroredNormalization);
+  string fingerprint=BatchFingerprint(jpeg?"jpeg-to-jpg-v1":format,source,inputs.Select(Path.GetFileName).ToList(),hashes,mirror);
+  string journalPath=BatchPath(output);BatchJournal journal=null;
+  if(File.Exists(journalPath)){
+   try{journal=ReadBatchJournal(journalPath);}catch(Exception e){return BatchFailure(null,"Cannot read batch journal: "+e.Message);}
+   if(journal.Fingerprint!=fingerprint)return BatchFailure(journal,"Batch destination belongs to a different source, format, preset or setting. Use a fresh output directory.");
+   if(journal.Items.Count!=inputs.Count)return BatchFailure(journal,"Batch journal item count differs from its fingerprint");
+   for(int i=0;i<inputs.Count;i++){
+    if(!String.Equals(journal.Items[i].Input,inputs[i],StringComparison.OrdinalIgnoreCase)||!String.Equals(journal.Items[i].Output,outputs[i],StringComparison.OrdinalIgnoreCase))return BatchFailure(journal,"Batch journal paths do not match its fingerprint");
+   }
+  }else{
+   if(resume)return BatchFailure(null,"No batch journal to resume in "+output);
+   var occupied=outputs.Where(File.Exists).ToArray();
+   if(occupied.Length>0)return BatchFailure(null,"Batch output already exists without a matching journal: "+String.Join(", ",occupied));
+  }
+  if(!apply){
+   bool complete=journal!=null&&journal.Completed;
+   Print(new {command="batch",preview=true,format,state=complete?"completed":journal!=null?"in-progress":"planned",outputs,items=(journal==null?inputs.Select((p,i)=>new {index=i,input=p,output=outputs[i],status="pending"}):journal.Items.Select(ItemView)).ToArray()});
+   return 0;
+  }
+  if(journal!=null&&!journal.Completed&&!resume)return BatchFailure(journal,"Batch was interrupted. Inspect outputs and rerun the same command with --resume.");
+  if(journal==null){
+   try{Directory.CreateDirectory(output);}catch(Exception e){return BatchFailure(null,"Cannot create batch output directory: "+e.Message);}
+   journal=new BatchJournal{Version=1,Fingerprint=fingerprint,Format=format,Source=source,Output=output,Completed=false,Items=new List<BatchItem>()};
+   for(int i=0;i<inputs.Count;i++)journal.Items.Add(new BatchItem{Index=i,Input=inputs[i],Output=outputs[i],Status="pending"});
+   try{WriteBatchJournal(journalPath,journal);}catch(Exception e){return BatchFailure(journal,"Cannot create batch journal: "+e.Message);}
+  }
+  try{
+   if(journal.Completed){
+    foreach(var x in journal.Items)VerifyBatchOutput(x,format);
+   }else{
+    if(reuse){
+     editSession=new EditSession();
+     if(journal.Items.Any(x=>x.Status!="done")){
+      // Opt-in reuse keeps the export gate for the whole render pass; default batches still interleave item by item.
+      try{renderGate=AcquireExport();}catch(Exception e){return BatchFailure(journal,e.Message);}
+     }
+    }
+    foreach(var item in journal.Items){
+     if(item.Status=="done"){VerifyBatchOutput(item,format);continue;}
+     if(File.Exists(item.Output))return BatchFailure(journal,"Output appeared outside the batch journal; inspect or move it before resuming: "+item.Output);
+     item.Status="running";item.Error=null;WriteBatchJournal(journalPath,journal);
+     try{
+      preset=format=="xml"?item.Output:null;settings=null;
+      if(reuse)RunEdit(item.Input,item.Output,editSession);
+      else using(var gate=AcquireExport()){try{RunEdit(item.Input,item.Output);}finally{gate.ReleaseMutex();}}
+      if(format!="xml"){
+       int bits=format=="tif"?16:8;Inspect(item.Output,bits);
+       using(var stream=File.OpenRead(item.Output))using(var image=Image.FromStream(stream,false,true)){item.Orientation=Orientation(image);item.Width=image.Width;item.Height=image.Height;item.Depth=bits;}
+      }
+      item.Bytes=new FileInfo(item.Output).Length;item.Sha256=HashFile(item.Output);item.Status="done";item.Error=null;
+      WriteBatchJournal(journalPath,journal);
+     }catch(Exception e){
+      item.Status="failed";item.Error=e.Message;
+      try{WriteBatchJournal(journalPath,journal);}catch{}
+      return BatchFailure(journal,"Batch stopped at "+Path.GetFileName(item.Input)+": "+e.Message);
+     }
+    }
+    foreach(var x in journal.Items)VerifyBatchOutput(x,format);
+    journal.Completed=true;WriteBatchJournal(journalPath,journal);
+   }
+   Print(new {command="batch",preview=false,format,state="completed",outputs=journal.Items.Select(x=>x.Output).ToArray(),items=journal.Items.Select(ItemView).ToArray()});
+   return 0;
+  }catch(Exception e){return BatchFailure(journal,e.Message);}
+  }finally{
+   if(editSession!=null)editSession.Close();
+   if(renderGate!=null){renderGate.ReleaseMutex();renderGate.Dispose();}
+   if(job!=null){job.ReleaseMutex();job.Dispose();}
+  }
+ }
+}
+
+
+
+
