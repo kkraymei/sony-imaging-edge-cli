@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 // Opens Edit's export/save dialog.
@@ -113,5 +114,45 @@ partial class Iedt {
    final=StallReport(pid,main),
    windows=Win.Windows(pid).Where(h=>Win.IsWindowVisible(h)).Select(h=>new {cls=Win.Text(h,true),title=Win.Text(h),enabled=Msg.IsWindowEnabled(h)}).ToArray()}));
   throw new Exception("Timeout: output dialog");
+ }
+ // Set folder check, format, bit depth or quality and file name, then press Save.
+ static void FillSaveDialog(int pid,IntPtr dlg,string dest,string tmp,bool tif){
+  Func<int,string,IntPtr> ctrl=(id,c)=>Find(pid,dlg,id,c);
+  var folder=new StringBuilder(512);
+  Wait(()=>{
+   var fmt=ctrl(1136,"ComboBox");var filename=ctrl(1148,"Edit");var save=ctrl(1,"Button");
+   folder.Clear();
+   if(fmt==IntPtr.Zero||filename==IntPtr.Zero||save==IntPtr.Zero||!Msg.IsWindowEnabled(fmt)||!Msg.IsWindowEnabled(filename)||!Msg.IsWindowEnabled(save))return IntPtr.Zero;
+   int count=Msg.Send(fmt,326,0,IntPtr.Zero),selected=Msg.Send(fmt,327,0,IntPtr.Zero);
+   if(count<=0||selected<0||selected>=count)return IntPtr.Zero;
+   return Msg.Read(ctrl(1137,"ComboBox"),13,512,folder)>0&&folder.ToString()==Path.GetFileName(dest)?dlg:IntPtr.Zero;
+  },"read folder",10);
+  Check(folder.ToString()==Path.GetFileName(dest),"Unexpected folder: "+folder+" expected "+dest);
+  var formatBox=ctrl(1136,"ComboBox");
+  SelectItem(formatBox,dlg,1136,tif?1:0,tif?"TIF":"JPG");
+  Wait(()=>Msg.Send(formatBox,327,0,IntPtr.Zero)==(tif?1:0)?formatBox:IntPtr.Zero,"select format",5);
+  if(tif){
+   var radio=ctrl(1700,"Button");
+   Wait(()=>radio!=IntPtr.Zero&&Msg.IsWindowEnabled(radio)?radio:IntPtr.Zero,"16 bit option",8);
+   Send(radio,245);Wait(()=>Send(radio,240)==1?radio:IntPtr.Zero,"16 bit",5);
+  }else{
+   var backup=ctrl(1701,"Button");if(backup!=IntPtr.Zero&&Msg.IsWindowEnabled(backup))Send(backup,245);
+   var q=ctrl(1312,"ComboBox");
+   Wait(()=>q!=IntPtr.Zero&&Msg.IsWindowEnabled(q)&&Msg.Send(q,326,0,IntPtr.Zero)==4?q:IntPtr.Zero,"JPEG quality list",8);
+   Check(Send(q,334,3)==3,"JPEG quality failed");
+   Wait(()=>Msg.Send(q,327,0,IntPtr.Zero)==3?q:IntPtr.Zero,"JPEG quality",5);
+   Msg.Send(Win.Windows(pid,dlg).First(h=>Win.Text(h,true)=="#32770" && Find(pid,h,1312,"ComboBox")==q),273,65536+1312,q);
+  }
+  Check(Msg.Write(ctrl(1148,"Edit"),12,0,Path.GetFileName(tmp))==1,"Filename failed");
+  Win.PostMessage(ctrl(1,"Button"),245,IntPtr.Zero,IntPtr.Zero);
+ }
+ static void WaitRendered(Process p,int pid,IntPtr main,IntPtr dlg,string tmp){
+  Wait(()=>{
+   if(p.HasExited)throw new Exception("Edit exited during render");
+   if(File.Exists(tmp) && !Win.Windows(pid).Contains(dlg)){
+    try{using(var f=File.Open(tmp,FileMode.Open,FileAccess.Read,FileShare.None))if(f.Length>1024)return main;}catch(IOException){}
+   }
+   return IntPtr.Zero;
+  },"render",180);
  }
 }

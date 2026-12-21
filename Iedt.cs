@@ -185,6 +185,67 @@ partial class Iedt {
    }catch(IOException){Thread.Sleep(250);}catch(UnauthorizedAccessException){Thread.Sleep(250);}
   }
  }
+ // Folder Edit exports to: its saved preference, or the fallback when none is set.
+ static string ExportFolder(string fallback){
+  string config=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),@"Sony Corporation\Imaging Edge\Edit\config.xml");
+  string dest=fallback;
+  if(File.Exists(config)){
+   var doc=new System.Xml.XmlDocument{XmlResolver=null};doc.Load(config);
+   var path=doc.SelectSingleNode("//key[.='ExportParameters']/following-sibling::dict[1]/key[.='Path']/following-sibling::string[1]");
+   if(path!=null && Directory.Exists(path.InnerText))dest=path.InnerText.TrimEnd('\\');
+  }
+  return dest;
+ }
+ // Edit lists the JPEG-only features in a notice after loading. Confirm it, or go on once the window stays enabled.
+ static void DismissJpegNotice(int pid,IntPtr main){
+  bool noticeDismissed=false;
+  var noticeDeadline=DateTime.UtcNow.AddSeconds(15);
+  var quietSince=DateTime.UtcNow;
+  while(DateTime.UtcNow<noticeDeadline){
+   bool visibleNotice=false;
+   foreach(var d in Win.Windows(pid)){
+    if(!Win.IsWindowVisible(d)||Win.Text(d)!="Imaging Edge Desktop")continue;
+    var label=Find(pid,d,2116,"Static");
+    if(label!=IntPtr.Zero&&Win.Text(label).Contains("仅以下功能可用于 JPEG")){
+     visibleNotice=true;
+     if(!noticeDismissed){Press(Find(pid,d,1,"Button"));noticeDismissed=true;}
+    }
+   }
+   if(!visibleNotice&&Msg.IsWindowEnabled(main)&&(noticeDismissed||(DateTime.UtcNow-quietSince).TotalSeconds>=2.5))break;
+   if(!Msg.IsWindowEnabled(main))quietSince=DateTime.UtcNow;
+   Thread.Sleep(100);
+  }
+  Check(Msg.IsWindowEnabled(main),"JPEG notice");
+ }
+ static void VerifyRendered(string raw,string tmp,bool tif){
+  InspectSettled(tmp,tif?16:8);
+  if(Option("rotate")!=0)VerifyRotation(raw,tmp,Option("rotate"));
+  if(Option("crop-width")>0)using(var im=Image.FromFile(tmp)){
+   bool swap=Orientation(im)>=5&&Orientation(im)<=8;
+   Check((swap?im.Height:im.Width)==Option("crop-width")&&(swap?im.Width:im.Height)==Option("crop-height"),"Rendered crop mismatch");
+  }
+ }
+ // Close the document (reuse) or Edit itself, commit a JPEG once Edit lets go of it, and remove the input copy.
+ static void Finish(Process p,int pid,IntPtr main,EditSession session,string name,string raw,string tmp,string output,string dir,bool commitJpeg){
+  if(session!=null){
+   CloseDocument(pid,main,name,Path.GetFileName(tmp));
+   if(commitJpeg)File.Move(tmp,output);
+   Exception locked=null;
+   for(int i=0;i<50;i++){
+    try{File.SetAttributes(raw,FileAttributes.Normal);File.Delete(raw);locked=null;break;}catch(IOException e){locked=e;Thread.Sleep(100);}
+   }
+   if(locked!=null)throw new IOException("Edit still holds the temporary copy",locked);
+   if(!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir);
+   if(!session.Alive)throw new Exception("Edit exited after closing document");
+  }else{
+   CloseCopy(pid,main,name,Path.GetFileName(tmp));
+   if(p.WaitForExit(10000)){
+    if(commitJpeg)File.Move(tmp,output);
+    File.SetAttributes(raw,FileAttributes.Normal);File.Delete(raw);
+    if(!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir);
+   }else throw new Exception("Edit did not close");
+  }
+ }
  static void RunEditOnce(string input,string output,EditSession session){
   var timer=new PhaseTimer();
   var running=Process.GetProcessesByName("Edit");
@@ -196,13 +257,7 @@ partial class Iedt {
   Directory.CreateDirectory(dir);
   bool jpeg=IsJpeg(input); string name=jpeg?"source.JPG":"source.ARW";
   string raw=Path.Combine(dir,name);
-  string config=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),@"Sony Corporation\Imaging Edge\Edit\config.xml");
-  string dest=dir;
-  if(File.Exists(config)){
-   var doc=new System.Xml.XmlDocument{XmlResolver=null};doc.Load(config);
-   var path=doc.SelectSingleNode("//key[.='ExportParameters']/following-sibling::dict[1]/key[.='Path']/following-sibling::string[1]");
-   if(path!=null && Directory.Exists(path.InnerText))dest=path.InnerText.TrimEnd('\\');
-  }
+  string dest=ExportFolder(dir);
   string tmp=Path.Combine(dest,Path.GetFileName(dir)+(tif?".tif":".jpg"));
   Check(Path.IsPathRooted(dest) && !dest.StartsWith(@"\\") && new DriveInfo(Path.GetPathRoot(dest)).DriveType==DriveType.Fixed,"Select a local output folder in Edit");
   File.Copy(input,raw);
@@ -222,26 +277,7 @@ partial class Iedt {
    var menu=Win.GetSubMenu(Win.GetMenu(main),0);
    Check(Enumerable.Range(0,Win.GetMenuItemCount(menu)).Any(i=>Win.GetMenuItemID(menu,i)==41217),"Unsupported Edit menu");
    timer.Mark("launch");
-   if(jpeg){
-   bool noticeDismissed=false;
-   var noticeDeadline=DateTime.UtcNow.AddSeconds(15);
-   var quietSince=DateTime.UtcNow;
-   while(DateTime.UtcNow<noticeDeadline){
-    bool visibleNotice=false;
-    foreach(var d in Win.Windows(pid)){
-     if(!Win.IsWindowVisible(d)||Win.Text(d)!="Imaging Edge Desktop")continue;
-     var label=Find(pid,d,2116,"Static");
-     if(label!=IntPtr.Zero&&Win.Text(label).Contains("仅以下功能可用于 JPEG")){
-      visibleNotice=true;
-      if(!noticeDismissed){Press(Find(pid,d,1,"Button"));noticeDismissed=true;}
-     }
-    }
-    if(!visibleNotice&&Msg.IsWindowEnabled(main)&&(noticeDismissed||(DateTime.UtcNow-quietSince).TotalSeconds>=2.5))break;
-    if(!Msg.IsWindowEnabled(main))quietSince=DateTime.UtcNow;
-    Thread.Sleep(100);
-   }
-   Check(Msg.IsWindowEnabled(main),"JPEG notice");
-   }
+   if(jpeg)DismissJpegNotice(pid,main);
    timer.Mark("settle");
    if(jpeg)settings=JpegSettings(pid,main);
    else if(reading||advanced||expected.Count>0){Prepare(pid,main,dir);Geometry(pid,main);settings=ReadSettings(pid,main,dir);}
@@ -251,73 +287,18 @@ partial class Iedt {
    }
    timer.Mark("tune");
    if(!reading){
-   WaitQuiet(pid,main);
-   timer.Mark("quiet");
-   var dlg=OpenSaveDialog(pid,main,jpeg?57604:41217);
-   timer.Mark("saveOpen");
-   Func<int,string,IntPtr> ctrl=(id,c)=>Find(pid,dlg,id,c);
-   var folder=new StringBuilder(512);
-   Wait(()=>{
-    var fmt=ctrl(1136,"ComboBox");var filename=ctrl(1148,"Edit");var save=ctrl(1,"Button");
-    folder.Clear();
-    if(fmt==IntPtr.Zero||filename==IntPtr.Zero||save==IntPtr.Zero||!Msg.IsWindowEnabled(fmt)||!Msg.IsWindowEnabled(filename)||!Msg.IsWindowEnabled(save))return IntPtr.Zero;
-    int count=Msg.Send(fmt,326,0,IntPtr.Zero),selected=Msg.Send(fmt,327,0,IntPtr.Zero);
-    if(count<=0||selected<0||selected>=count)return IntPtr.Zero;
-    return Msg.Read(ctrl(1137,"ComboBox"),13,512,folder)>0&&folder.ToString()==Path.GetFileName(dest)?dlg:IntPtr.Zero;
-   },"read folder",10);
-   Check(folder.ToString()==Path.GetFileName(dest),"Unexpected folder: "+folder+" expected "+dest);
-   var formatBox=ctrl(1136,"ComboBox");
-   SelectItem(formatBox,dlg,1136,tif?1:0,tif?"TIF":"JPG");
-   Wait(()=>Msg.Send(formatBox,327,0,IntPtr.Zero)==(tif?1:0)?formatBox:IntPtr.Zero,"select format",5);
-   if(tif){
-    var radio=ctrl(1700,"Button");
-    Wait(()=>radio!=IntPtr.Zero&&Msg.IsWindowEnabled(radio)?radio:IntPtr.Zero,"16 bit option",8);
-    Send(radio,245);Wait(()=>Send(radio,240)==1?radio:IntPtr.Zero,"16 bit",5);
-   }else{
-    var backup=ctrl(1701,"Button");if(backup!=IntPtr.Zero&&Msg.IsWindowEnabled(backup))Send(backup,245);
-    var q=ctrl(1312,"ComboBox");
-    Wait(()=>q!=IntPtr.Zero&&Msg.IsWindowEnabled(q)&&Msg.Send(q,326,0,IntPtr.Zero)==4?q:IntPtr.Zero,"JPEG quality list",8);
-    Check(Send(q,334,3)==3,"JPEG quality failed");
-    Wait(()=>Msg.Send(q,327,0,IntPtr.Zero)==3?q:IntPtr.Zero,"JPEG quality",5);
-    Msg.Send(Win.Windows(pid,dlg).First(h=>Win.Text(h,true)=="#32770" && Find(pid,h,1312,"ComboBox")==q),273,65536+1312,q);
+    WaitQuiet(pid,main);
+    timer.Mark("quiet");
+    var dlg=OpenSaveDialog(pid,main,jpeg?57604:41217);
+    timer.Mark("saveOpen");
+    FillSaveDialog(pid,dlg,dest,tmp,tif);
+    timer.Mark("saveFill");
+    WaitRendered(p,pid,main,dlg,tmp);
+    VerifyRendered(raw,tmp,tif);
+    timer.Mark("render");
+    if(!jpeg)File.Move(tmp,output);
    }
-   Check(Msg.Write(ctrl(1148,"Edit"),12,0,Path.GetFileName(tmp))==1,"Filename failed");
-   Win.PostMessage(ctrl(1,"Button"),245,IntPtr.Zero,IntPtr.Zero);
-   timer.Mark("saveFill");
-   Wait(()=>{
-    if(p.HasExited)throw new Exception("Edit exited during render");
-    if(File.Exists(tmp) && !Win.Windows(pid).Contains(dlg)){
-     try{using(var f=File.Open(tmp,FileMode.Open,FileAccess.Read,FileShare.None))if(f.Length>1024)return main;}catch(IOException){}
-    }
-    return IntPtr.Zero;
-   },"render",180);
-   InspectSettled(tmp,tif?16:8);
-   if(Option("rotate")!=0)VerifyRotation(raw,tmp,Option("rotate"));
-   if(Option("crop-width")>0)using(var im=Image.FromFile(tmp)){
-    bool swap=Orientation(im)>=5&&Orientation(im)<=8;
-    Check((swap?im.Height:im.Width)==Option("crop-width")&&(swap?im.Width:im.Height)==Option("crop-height"),"Rendered crop mismatch");
-   }
-   timer.Mark("render");
-   if(!jpeg)File.Move(tmp,output);
-   }
-   if(session!=null){
-    CloseDocument(pid,main,name,Path.GetFileName(tmp));
-    if(jpeg&&!reading)File.Move(tmp,output);
-    Exception locked=null;
-    for(int i=0;i<50;i++){
-     try{File.SetAttributes(raw,FileAttributes.Normal);File.Delete(raw);locked=null;break;}catch(IOException e){locked=e;Thread.Sleep(100);}
-    }
-    if(locked!=null)throw new IOException("Edit still holds the temporary copy",locked);
-    if(!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir);
-    if(!session.Alive)throw new Exception("Edit exited after closing document");
-   }else{
-    CloseCopy(pid,main,name,Path.GetFileName(tmp));
-    if(p.WaitForExit(10000)){
-     if(jpeg&&!reading)File.Move(tmp,output);
-     File.SetAttributes(raw,FileAttributes.Normal);File.Delete(raw);
-     if(!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir);
-    }else throw new Exception("Edit did not close");
-   }
+   Finish(p,pid,main,session,name,raw,tmp,output,dir,jpeg&&!reading);
    timer.Mark("close");timer.Emit(jpeg?"jpeg":"arw",pid,true);
   }catch(Exception e){
    if(stub!=null)try{if(!stub.HasExited){stub.Kill();stub.WaitForExit(5000);}}catch{}
