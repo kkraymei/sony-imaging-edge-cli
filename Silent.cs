@@ -25,8 +25,6 @@ partial class Iedt {
 
  [DllImport("user32",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateDesktopW(string name,IntPtr device,IntPtr mode,int flags,uint access,IntPtr sa);
  [DllImport("user32",SetLastError=true)] static extern bool CloseDesktop(IntPtr desktop);
- [DllImport("user32",SetLastError=true)] static extern IntPtr GetThreadDesktop(int thread);
- [DllImport("user32",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool GetUserObjectInformationW(IntPtr obj,int index,StringBuilder info,int length,out int needed);
  [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateJobObjectW(IntPtr sa,string name);
  [DllImport("kernel32",SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job,int cls,ref ExtendedLimit info,int length);
  [DllImport("kernel32",SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
@@ -38,7 +36,6 @@ partial class Iedt {
  [DllImport("kernel32",SetLastError=true)] static extern bool TerminateProcess(IntPtr process,int code);
  [DllImport("kernel32")] static extern int WaitForSingleObject(IntPtr h,int ms);
  [DllImport("kernel32",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h,out int code);
- [DllImport("kernel32")] static extern int GetCurrentThreadId();
 
  static Exception Win32(string what){return new Exception(what+" failed: "+new Win32Exception(Marshal.GetLastWin32Error()).Message);}
  static bool Truthy(string name){var v=Environment.GetEnvironmentVariable(name);return !String.IsNullOrEmpty(v)&&v!="0"&&!v.Equals("false",StringComparison.OrdinalIgnoreCase);}
@@ -60,10 +57,6 @@ partial class Iedt {
   }catch(Exception e){if(PhaseTimer.enabled)Console.Error.WriteLine("iedt-job "+json.Serialize(new {pid=p.Id,error=e.Message}));}
  }
 
- static string CurrentDesktop(){
-  var b=new StringBuilder(256);int n;
-  return GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),2,b,b.Capacity*2,out n)?b.ToString():"";
- }
  static string Command(string[] args){
   for(int i=0;i<args.Length;i++){
    if(valueOptions.Contains(args[i])){i++;continue;}
