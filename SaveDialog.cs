@@ -55,11 +55,13 @@ partial class Iedt {
   }catch(Exception e){Console.Error.WriteLine("iedt-quiet "+json.Serialize(new {error=e.Message}));return;}
   if(!quiet||PhaseTimer.enabled)Console.Error.WriteLine("iedt-quiet "+json.Serialize(new {quiet,waitedMs=Math.Round(clock.Elapsed.TotalMilliseconds),cpuMsLast800=Math.Round(cpuInWindow)}));
  }
+ // What the last finished render looked like, so a batch does not decode the same file again.
+ static ImageFacts rendered;
  // The render wait accepts the file once it can be opened exclusively, but Edit may reopen it right after.
  static void InspectSettled(string path,int bits){
   var clock=Stopwatch.StartNew();
   while(true){
-   try{Inspect(path,bits);return;}
+   try{rendered=ReadImage(path,bits);return;}
    catch(IOException){if(clock.Elapsed.TotalSeconds>10)throw;Thread.Sleep(250);}
   }
  }
