@@ -60,16 +60,21 @@ partial class Iedt {
   }
  }
  static int Orientation(Image im){return im.PropertyIdList.Contains(274)?BitConverter.ToUInt16(im.GetPropertyItem(274).Value,0):1;}
- static object Inspect(string path,int bits=0,bool shareRead=false){
+ sealed class ImageFacts{public int Width,Height,Orientation,Depth;public long Bytes;}
+ // Opens the image with GDI+ validation. A damaged TIFF usually fails here; a JPEG cut short does not.
+ static ImageFacts ReadImage(string path,int bits=0,bool shareRead=false){
   using(var f=File.Open(path,FileMode.Open,FileAccess.Read,shareRead?FileShare.Read:FileShare.None))
   using(var im=Image.FromStream(f,false,true)){
    bool tif=im.RawFormat.Guid==System.Drawing.Imaging.ImageFormat.Tiff.Guid;
    int depth=tif?BitConverter.ToUInt16(im.GetPropertyItem(258).Value,0):8;
    Check(bits==0 || (depth==bits && (bits==16?tif:im.RawFormat.Guid==System.Drawing.Imaging.ImageFormat.Jpeg.Guid)),"Unexpected image format or depth");
-   int orientation=Orientation(im);
-   bool swap=orientation>=5&&orientation<=8;
-   return new {path,im.Width,im.Height,orientation,displayWidth=swap?im.Height:im.Width,displayHeight=swap?im.Width:im.Height,depth,bytes=f.Length};
+   return new ImageFacts{Width=im.Width,Height=im.Height,Orientation=Orientation(im),Depth=depth,Bytes=f.Length};
   }
+ }
+ static object Inspect(string path,int bits=0,bool shareRead=false){
+  var i=ReadImage(path,bits,shareRead);
+  bool swap=i.Orientation>=5&&i.Orientation<=8;
+  return new {path,i.Width,i.Height,orientation=i.Orientation,displayWidth=swap?i.Height:i.Width,displayHeight=swap?i.Width:i.Height,depth=i.Depth,bytes=i.Bytes};
  }
  static IntPtr Wait(Func<IntPtr> fn,string step,int seconds=40){
   var t=Stopwatch.StartNew();

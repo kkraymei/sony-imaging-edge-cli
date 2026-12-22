@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -16,6 +15,7 @@ partial class Iedt {
   public string Error {get;set;}
   public string Sha256 {get;set;}
   public long Bytes {get;set;}
+  public long Written {get;set;} // last write time (UTC ticks) of the bytes behind Sha256; 0 in older journals
   public int Orientation {get;set;}
   public int Width {get;set;}
   public int Height {get;set;}
@@ -78,15 +78,33 @@ partial class Iedt {
  }
  static void VerifyBatchOutputCore(BatchItem x,string format){
   Check(File.Exists(x.Output),"Committed batch output is missing: "+x.Output);
+  long written=File.GetLastWriteTimeUtc(x.Output).Ticks;
   Check(HashFile(x.Output)==x.Sha256,"Committed batch output changed: "+x.Output);
   if(format!="xml"){
-   Inspect(x.Output,format=="tif"?16:8);
-   using(var stream=File.OpenRead(x.Output))using(var image=Image.FromStream(stream,false,true))
-   {
-    x.Orientation=Orientation(image);
-    Check(image.Width==x.Width&&image.Height==x.Height&&(format=="tif"?16:8)==x.Depth,"Committed batch output metadata changed: "+x.Output);
-   }
+   var image=ReadImage(x.Output,format=="tif"?16:8);
+   x.Orientation=image.Orientation;
+   Check(image.Width==x.Width&&image.Height==x.Height&&image.Depth==x.Depth,"Committed batch output metadata changed: "+x.Output);
   }
+  x.Written=written;verified.Add(x.Output);
+ }
+ // Outputs this process has fully checked. A journal alone never puts a file here.
+ static readonly HashSet<string> verified=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+ static bool Unchanged(BatchItem x){
+  var f=new FileInfo(x.Output);
+  return x.Written!=0&&f.Exists&&f.Length==x.Bytes&&f.LastWriteTimeUtc.Ticks==x.Written;
+ }
+ // Reads and records a new output. The time is taken first: a later write makes Unchanged false, never true.
+ static void CommitBatchOutput(BatchItem x,string format){
+  if(format!="xml"){
+   var image=ReadImage(x.Output,format=="tif"?16:8);
+   x.Orientation=image.Orientation;x.Width=image.Width;x.Height=image.Height;x.Depth=image.Depth;
+  }
+  x.Written=File.GetLastWriteTimeUtc(x.Output).Ticks;
+  x.Bytes=new FileInfo(x.Output).Length;x.Sha256=HashFile(x.Output);verified.Add(x.Output);
+ }
+ // End of a batch: files checked earlier in this run are read again only if their size or time changed since.
+ static void VerifyBatchEnd(BatchJournal journal,string format){
+  foreach(var x in journal.Items.Where(x=>x.Status=="done"))if(!verified.Contains(x.Output)||!Unchanged(x))VerifyBatchOutput(x,format);
  }
  static string BatchFingerprint(string format,string source,List<string> names,List<string> hashes,bool normalizeMirrored){
   var s=new StringBuilder();
@@ -199,11 +217,7 @@ partial class Iedt {
       preset=format=="xml"?item.Output:null;settings=null;
       if(reuse)RunEdit(item.Input,item.Output,editSession);
       else using(var gate=AcquireExport()){try{RunEdit(item.Input,item.Output);}finally{gate.ReleaseMutex();}}
-      if(format!="xml"){
-       int bits=format=="tif"?16:8;Inspect(item.Output,bits);
-       using(var stream=File.OpenRead(item.Output))using(var image=Image.FromStream(stream,false,true)){item.Orientation=Orientation(image);item.Width=image.Width;item.Height=image.Height;item.Depth=bits;}
-      }
-      item.Bytes=new FileInfo(item.Output).Length;item.Sha256=HashFile(item.Output);item.LookSkipped=lookSkipped;item.Status="done";item.Error=null;row=0;
+      CommitBatchOutput(item,format);item.LookSkipped=lookSkipped;item.Status="done";item.Error=null;row=0;
      }catch(Exception e){
       item.Status="failed";item.Error=e.Message;row++;
       try{WriteBatchJournal(journalPath,journal);}catch{}
@@ -215,7 +229,7 @@ partial class Iedt {
      }
      WriteBatchJournal(journalPath,journal);
     }
-    foreach(var x in journal.Items.Where(x=>x.Status=="done"))VerifyBatchOutput(x,format);
+    VerifyBatchEnd(journal,format);
     var bad=journal.Items.Where(x=>x.Status!="done").ToList();
     if(bad.Count>0)return BatchFailure(journal,bad.Count+" of "+journal.Items.Count+" items failed, the others are done: "+String.Join(", ",bad.Take(10).Select(x=>Path.GetFileName(x.Input)))+(bad.Count>10?", ...":"")+". Fix the cause and rerun with --resume. First error: "+bad[0].Error);
     journal.Completed=true;WriteBatchJournal(journalPath,journal);

@@ -17,6 +17,7 @@ partial class Iedt {
  static readonly string[] plannable={"export","preset","batch"};
  static string appliedPlan;
  static List<string> newTargets=new List<string>();
+ static string planJournal;
 
  static string[] Positionals(string[] argv){
   var list=new List<string>();
@@ -149,6 +150,7 @@ partial class Iedt {
    Approval.Claim(path,Expires(plan));
    appliedPlan=path;
    newTargets=targets.Where(x=>!File.Exists(x)).ToList();
+   planJournal=Positionals(argv)[0]=="batch"?targets.Last():null;
    args=argv.Concat(new[]{"--apply"}).ToArray();
    return null;
   }
@@ -191,13 +193,22 @@ partial class Iedt {
    throw new Exception("--apply from a non-interactive caller needs an approved plan: add --plan FILE.json instead of --apply, have a person run iedt approve FILE.json, then iedt apply FILE.json. ("+DirectApplyVariable+"=1 bypasses this for trusted scripts.)");
   return null;
  }
+ // Hashes the batch (often a --silent child process) has just recorded for the files it made, so the receipt
+ // does not read them all again. Only for outputs that are new since the plan started and unchanged since hashing.
+ static Dictionary<string,string> RecordedHashes(){
+  var map=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+  if(planJournal==null||!File.Exists(planJournal))return map;
+  try{foreach(var x in ReadBatchJournal(planJournal).Items)if(x.Status=="done"&&Unchanged(x))map[x.Output]=x.Sha256;}catch{map.Clear();}
+  return map;
+ }
  static int FinishPlan(int code){
   if(appliedPlan==null)return code;
   try{
+   var known=RecordedHashes();
    Approval.WriteReceipt(appliedPlan,json.Serialize(new Dictionary<string,object>{
     {"status",code==0?"applied":"failed"},{"exit_code",code},{"digest",Approval.HashFile(appliedPlan)},
     {"finished",DateTime.UtcNow.ToString("o")},
-    {"created",newTargets.Where(File.Exists).Select(x=>new Dictionary<string,object>{{"path",x},{"sha256",HashFile(x)}}).ToArray()}}));
+    {"created",newTargets.Where(File.Exists).Select(x=>new Dictionary<string,object>{{"path",x},{"sha256",known.ContainsKey(x)?known[x]:HashFile(x)}}).ToArray()}}));
   }catch(Exception e){Console.Error.WriteLine("iedt-plan receipt not written: "+e.Message);}
   return code;
  }
