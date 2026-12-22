@@ -45,8 +45,14 @@ partial class Iedt {
   using(var stream=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None,65536,FileOptions.WriteThrough)){
    var bytes=new UTF8Encoding(false).GetBytes(text);stream.Write(bytes,0,bytes.Length);stream.Flush(true);
   }
-  if(File.Exists(path))File.Replace(tmp,path,null,true);else File.Move(tmp,path);
+  // Antivirus, indexing or a sync client can hold the journal for a moment. The old journal stays valid while waiting.
+  for(int i=0;;i++){
+   try{if(File.Exists(path))File.Replace(tmp,path,null,true);else File.Move(tmp,path);return;}
+   catch(Exception e){if(!(e is IOException||e is UnauthorizedAccessException)||i>=JournalRetries)throw new IOException("Cannot update batch journal "+path+": "+e.Message.Trim(),e);}
+   System.Threading.Thread.Sleep(200);
+  }
  }
+ const int JournalRetries=50;
  static BatchJournal ReadBatchJournal(string path){
   Check(new FileInfo(path).Length<16*1024*1024,"Batch journal is oversized");
   var j=json.Deserialize<BatchJournal>(File.ReadAllText(path,Encoding.UTF8));
@@ -54,7 +60,7 @@ partial class Iedt {
   return j;
  }
  static int BatchFailure(BatchJournal journal,string message){
-  Print(new {command="batch",preview=false,partial=true,error=message,outputs=journal==null?new string[0]:journal.Items.Where(x=>x.Status=="done").Select(x=>x.Output).ToArray(),items=journal==null?new object[0]:journal.Items.Select(ItemView).ToArray()});
+  Print(new {command="batch",preview=false,partial=true,error=message,outputs=journal==null?new string[0]:journal.Items.Where(x=>x.Status=="done").Select(x=>x.Output).ToArray(),failed=journal==null?new string[0]:journal.Items.Where(x=>x.Status=="failed").Select(x=>Path.GetFileName(x.Input)).ToArray(),items=journal==null?new object[0]:journal.Items.Select(ItemView).ToArray()});
   return 2;
  }
  static object ItemView(BatchItem x){
@@ -98,10 +104,11 @@ partial class Iedt {
   for(int i=0;i<names.Count;i++)s.AppendLine("input:"+names[i]+":"+hashes[i]);
   return HashText(s.ToString());
  }
+ // Failures that every remaining item would hit too. Anything else fails one item and the batch goes on,
+ // until this many items in a row have failed: then the cause is probably not the photos.
+ static readonly string[] batchWide={"Please close Sony Edit first","Select a local output folder","Unsupported Edit menu","Unexpected folder","Busy"};
+ const int MaxConsecutiveFailures=3;
  static int Batch(string[] args,bool apply){
-  return BatchCore(args,apply);
- }
- static int BatchCore(string[] args,bool apply){
   string format=null,sourceArg=null,outArg=null;bool resume=false,jpeg=false,reuse=false,strictLook=false;
   for(int i=1;i<args.Length;i++){
    if(args[i]=="--format"){Check(format==null&&++i<args.Length,"Use --format jpg|tif|xml once");format=args[i].ToLowerInvariant();}
@@ -116,8 +123,7 @@ partial class Iedt {
   }
   Check(sourceArg!=null&&outArg!=null&&format!=null,"Use: iedt batch SRC OUT --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--strict-look] [--resume] [--apply]");
   Check(new[]{ "jpg","tif","xml"}.Contains(format),"Batch format must be jpg, tif or xml");
-  Check(!resume||apply,"--resume requires --apply");
-  Check(!reuse||jpeg&&format=="jpg","--reuse requires --input jpeg and --format jpg");
+  Check(!reuse||format!="xml","--reuse requires --format jpg or tif");
   Check(!strictLook||look!=null,"--strict-look requires --set look=...");
   // A template carries its own ColorModeByNum, so skipping the look would load that value unverified.
   lookOptional=!jpeg&&!strictLook&&template==null;
@@ -155,12 +161,15 @@ partial class Iedt {
    var occupied=outputs.Where(File.Exists).ToArray();
    if(occupied.Length>0)return BatchFailure(null,"Batch output already exists without a matching journal: "+String.Join(", ",occupied));
   }
+  var pending=(journal==null?inputs:journal.Completed?new List<string>():journal.Items.Where(x=>x.Status!="done").Select(x=>x.Input).ToList());
+  var disk=DiskFor(pending,output,format);
   if(!apply){
    bool complete=journal!=null&&journal.Completed;
-   Print(new {command="batch",preview=true,format,state=complete?"completed":journal!=null?"in-progress":"planned",outputs,items=(journal==null?inputs.Select((p,i)=>new {index=i,input=p,output=outputs[i],status="pending"}):journal.Items.Select(ItemView)).ToArray()});
+   Print(new {command="batch",preview=true,format,state=complete?"completed":journal!=null?"in-progress":"planned",outputs,disk,damaged=DamagedRaws(pending),items=(journal==null?inputs.Select((p,i)=>new {index=i,input=p,output=outputs[i],status="pending"}):journal.Items.Select(ItemView)).ToArray()});
    return 0;
   }
   if(journal!=null&&!journal.Completed&&!resume)return BatchFailure(journal,"Batch was interrupted. Inspect outputs and rerun the same command with --resume.");
+  if(!disk.ok)return BatchFailure(journal,DiskProblem(disk)+". Nothing was run.");
   if(journal==null){
    try{Directory.CreateDirectory(output);}catch(Exception e){return BatchFailure(null,"Cannot create batch output directory: "+e.Message);}
    journal=new BatchJournal{Version=1,Fingerprint=fingerprint,Format=format,Source=source,Output=output,Completed=false,Items=new List<BatchItem>()};
@@ -178,11 +187,15 @@ partial class Iedt {
       try{renderGate=AcquireExport();}catch(Exception e){return BatchFailure(journal,e.Message);}
      }
     }
+    int row=0;
     foreach(var item in journal.Items){
      if(item.Status=="done"){VerifyBatchOutput(item,format);continue;}
-     if(File.Exists(item.Output))return BatchFailure(journal,"Output appeared outside the batch journal; inspect or move it before resuming: "+item.Output);
+     // Other programs may have used the space since the batch started.
+     var room=DiskFor(new[]{item.Input},output,format);
+     if(!room.ok)return BatchFailure(journal,"Batch stopped before "+Path.GetFileName(item.Input)+": "+DiskProblem(room));
      item.Status="running";item.Error=null;WriteBatchJournal(journalPath,journal);
      try{
+      Check(!File.Exists(item.Output),"Output appeared outside the batch journal; inspect or move it before resuming: "+item.Output);
       preset=format=="xml"?item.Output:null;settings=null;
       if(reuse)RunEdit(item.Input,item.Output,editSession);
       else using(var gate=AcquireExport()){try{RunEdit(item.Input,item.Output);}finally{gate.ReleaseMutex();}}
@@ -190,15 +203,21 @@ partial class Iedt {
        int bits=format=="tif"?16:8;Inspect(item.Output,bits);
        using(var stream=File.OpenRead(item.Output))using(var image=Image.FromStream(stream,false,true)){item.Orientation=Orientation(image);item.Width=image.Width;item.Height=image.Height;item.Depth=bits;}
       }
-      item.Bytes=new FileInfo(item.Output).Length;item.Sha256=HashFile(item.Output);item.LookSkipped=lookSkipped;item.Status="done";item.Error=null;
-      WriteBatchJournal(journalPath,journal);
+      item.Bytes=new FileInfo(item.Output).Length;item.Sha256=HashFile(item.Output);item.LookSkipped=lookSkipped;item.Status="done";item.Error=null;row=0;
      }catch(Exception e){
-      item.Status="failed";item.Error=e.Message;
+      item.Status="failed";item.Error=e.Message;row++;
       try{WriteBatchJournal(journalPath,journal);}catch{}
-      return BatchFailure(journal,"Batch stopped at "+Path.GetFileName(item.Input)+": "+e.Message);
+      bool stop=batchWide.Any(e.Message.StartsWith)||strictLook&&e.Message.StartsWith("Look unavailable on this RAW");
+      if(stop||row>=MaxConsecutiveFailures)
+       return BatchFailure(journal,"Batch stopped at "+Path.GetFileName(item.Input)+(stop?"":" after "+row+" failures in a row")+": "+e.Message);
+      Console.Error.WriteLine("iedt-batch "+json.Serialize(new {failed=Path.GetFileName(item.Input),error=e.Message,next="continuing"}));
+      continue;
      }
+     WriteBatchJournal(journalPath,journal);
     }
-    foreach(var x in journal.Items)VerifyBatchOutput(x,format);
+    foreach(var x in journal.Items.Where(x=>x.Status=="done"))VerifyBatchOutput(x,format);
+    var bad=journal.Items.Where(x=>x.Status!="done").ToList();
+    if(bad.Count>0)return BatchFailure(journal,bad.Count+" of "+journal.Items.Count+" items failed, the others are done: "+String.Join(", ",bad.Take(10).Select(x=>Path.GetFileName(x.Input)))+(bad.Count>10?", ...":"")+". Fix the cause and rerun with --resume. First error: "+bad[0].Error);
     journal.Completed=true;WriteBatchJournal(journalPath,journal);
    }
    Print(new {command="batch",preview=false,format,state="completed",outputs=journal.Items.Select(x=>x.Output).ToArray(),lookSkipped=SkippedLooks(journal),items=journal.Items.Select(ItemView).ToArray()});

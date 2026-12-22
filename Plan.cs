@@ -81,11 +81,28 @@ partial class Iedt {
   var preview=plan["preview"] as Dictionary<string,object>;
   var outputs=preview==null||!preview.ContainsKey("outputs")?new List<string>():((IEnumerable)preview["outputs"]).Cast<object>().Select(x=>(string)x).ToList();
   s.AppendLine("输入 "+inputs.Count+" 个，计划输出 "+outputs.Count+" 个"+(preview!=null&&preview.ContainsKey("state")?"，批次状态 "+preview["state"]:""));
+  var disk=PlanDisk(plan);
+  if(disk!=null)s.AppendLine("磁盘      预计需要 "+Gigabytes(disk.needBytes)+"，可用 "+Gigabytes(disk.freeBytes)+(disk.ok?"":"（不足，无法执行）")+"  "+disk.folder);
+  var damaged=DamagedRaws(inputs.Select(x=>(string)x["path"]));
+  if(damaged.Length>0)s.AppendLine("RAW 损坏  "+damaged.Length+" 张会失败: "+String.Join("; ",damaged.Take(5))+(damaged.Length>5?"; …":""));
   const int shown=30;
   for(int i=0;i<Math.Min(shown,inputs.Count);i++)
    s.AppendLine("  "+Path.GetFileName((string)inputs[i]["path"])+(i<outputs.Count?"  ->  "+outputs[i]:""));
   if(inputs.Count>shown)s.AppendLine("  …另 "+(inputs.Count-shown)+" 个，完整列表见计划文件");
   return s.ToString().TrimEnd();
+ }
+ // ARW inputs Edit would silently turn into a black picture. Reported up front; the run fails only these.
+ static string[] DamagedRaws(IEnumerable<string> inputs){
+  return inputs.Where(x=>String.Equals(Path.GetExtension(x),".ARW",StringComparison.OrdinalIgnoreCase)&&File.Exists(x)).Select(RawProblem).Where(x=>x!=null).ToArray();
+ }
+ // Space a batch plan still needs now, or null for single exports and presets.
+ static DiskState PlanDisk(Dictionary<string,object> plan){
+  var argv=PlanArgv(plan);var p=Positionals(argv);
+  if(p[0]!="batch"||p.Length<3)return null;
+  string output=Full(Path.Combine((string)plan["cwd"],p[2])),format=OptionValue(argv,"--format").ToLowerInvariant();
+  var pending=((IEnumerable)plan["inputs"]).Cast<Dictionary<string,object>>().Select(x=>(string)x["path"])
+   .Where(x=>File.Exists(x)&&!File.Exists(Path.Combine(output,Path.GetFileNameWithoutExtension(x)+"."+format)));
+  return DiskFor(pending,output,format);
  }
  static void CheckDrift(Dictionary<string,object> plan){
   var now=PlanState(PlanArgv(plan));
@@ -115,14 +132,18 @@ partial class Iedt {
     // Preview only, like lr apply: a Flow preview must never run the plan.
     string trusted=TrustRefusal(path,plan);
     string status=Approval.Status(path);
-    bool ready=status=="approved"||(status=="pending"&&trusted==null);
-    Print(new{preview=true,action="apply",plan=path,status,ready,inputs=((IEnumerable)plan["inputs"]).Cast<object>().Count(),
+    var disk=PlanDisk(plan);
+    bool ready=(status=="approved"||(status=="pending"&&trusted==null))&&(disk==null||disk.ok);
+    Print(new{preview=true,action="apply",plan=path,status,ready,disk,inputs=((IEnumerable)plan["inputs"]).Cast<object>().Count(),
      outputs=PlanTargets(plan).ToArray(),next=ready?"iedt apply "+QuoteArg(path)+" --apply":null});
     return ready?0:2;
    }
    var argv=PlanArgv(plan);
    Environment.CurrentDirectory=(string)plan["cwd"];
    CheckDrift(plan);
+   // Before Claim, so a full disk does not use up the approval.
+   var space=PlanDisk(plan);
+   Check(space==null||space.ok,space==null?"":DiskProblem(space)+". Nothing was run; the plan is still valid.");
    ApproveTrusted(path,plan);
    var targets=PlanTargets(plan);
    Approval.Claim(path,Expires(plan));
@@ -159,7 +180,8 @@ partial class Iedt {
    string digest=Approval.WritePlan(path,json.Serialize(doc));
    string refusal=TrustRefusal(path,LoadPlan(path));
    Print(new {plan=path,sha256=digest,code=digest.Substring(0,Approval.CodeLength),status=refusal==null?"trusted":"pending",
-    inputs=((Array)state["inputs"]).Length,outputs=preview.ContainsKey("outputs")?preview["outputs"]:null,
+    inputs=((Array)state["inputs"]).Length,outputs=preview.ContainsKey("outputs")?preview["outputs"]:null,disk=preview.ContainsKey("disk")?preview["disk"]:null,
+    damaged=DamagedRaws(((IEnumerable)LoadPlan(path)["inputs"]).Cast<Dictionary<string,object>>().Select(x=>(string)x["path"])),
     next=refusal==null?"Inside the trusted folder; no approval needed: iedt apply "+QuoteArg(path)+" --apply"
      :"Approve (iedt approve "+QuoteArg(path)+" in a terminal, or --code after approval in chat), then: iedt apply "+QuoteArg(path)+" --apply"});
    return 0;

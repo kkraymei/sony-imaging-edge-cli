@@ -156,7 +156,7 @@ partial class Iedt {
  static XmlDocument Snapshot(int pid,IntPtr main,string dir){
   string file=Path.Combine(dir,"settings.xml");
   Win.PostMessage(main,273,(IntPtr)37395,IntPtr.Zero);
-  var dlg=Wait(()=>Win.Windows(pid).FirstOrDefault(h=>IsWindowVisible(h)&&Win.Text(h,true)=="#32770"&&Find(pid,h,1001,"Edit")!=IntPtr.Zero&&Find(pid,h,1,"Button")!=IntPtr.Zero),"settings dialog",15);
+  var dlg=Wait(()=>Win.Windows(pid).FirstOrDefault(h=>IsWindowVisible(h)&&Win.Text(h,true)=="#32770"&&Find(pid,h,1001,"Edit")!=IntPtr.Zero&&Find(pid,h,1,"Button")!=IntPtr.Zero),"settings dialog",30);
   Wait(()=>{
    var edit=Find(pid,dlg,1001,"Edit");var ok=Find(pid,dlg,1,"Button");
    return IsWindowVisible(dlg)&&Msg.IsWindowEnabled(dlg)&&edit!=IntPtr.Zero&&ok!=IntPtr.Zero&&Msg.IsWindowEnabled(edit)&&Msg.IsWindowEnabled(ok)?dlg:IntPtr.Zero;

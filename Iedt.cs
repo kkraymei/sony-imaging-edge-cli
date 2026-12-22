@@ -124,7 +124,13 @@ partial class Iedt {
   mutex.Dispose();
   throw new Exception(timeout==0?"Busy":"Busy: timed out after "+timeout+" ms waiting for "+resource);
  }
- static Mutex AcquireExport(){return AcquireGate("Local\\IEDTExport","another IEDT export");}
+ [System.Runtime.InteropServices.DllImport("kernel32")] static extern uint SetThreadExecutionState(uint flags);
+ // Every export passes this gate. Hold off idle sleep until this process ends, so an unattended or locked batch
+ // is not suspended halfway; the display may still turn off.
+ static Mutex AcquireExport(){
+  SetThreadExecutionState(0x80000001); // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+  return AcquireGate("Local\\IEDTExport","another IEDT export");
+ }
  static void Export(string input,string output){
   using(var mutex=AcquireExport()){
    try{RunEdit(input,output);}finally{mutex.ReleaseMutex();}
@@ -157,7 +163,7 @@ partial class Iedt {
  static bool IsJpeg(string path){return new[]{".jpg",".jpeg"}.Contains(Path.GetExtension(path).ToLowerInvariant());}
  static void RunEdit(string input,string output){RunEdit(input,output,null);}
  // Errors that another attempt cannot fix. Everything else (Sony UI timing) gets IEDT_RETRIES more attempts.
- static readonly string[] permanent={"Please close Sony Edit first","Select a local output folder","Unsupported Edit menu","Look unavailable on this RAW","Unexpected folder"};
+ static readonly string[] permanent={"Please close Sony Edit first","Select a local output folder","Unsupported Edit menu","Look unavailable on this RAW","Unexpected folder","RAW file"};
  static void RunEdit(string input,string output,EditSession session){
   int retries=1,value;
   var custom=Environment.GetEnvironmentVariable("IEDT_RETRIES");
@@ -252,6 +258,7 @@ partial class Iedt {
   bool allowed=running.Length==0||(session!=null&&session.Alive&&running.Length==1&&running[0].Id==session.Pid);
   foreach(var x in running)x.Dispose();
   Check(allowed,"Please close Sony Edit first");
+  if(!IsJpeg(input)){string problem=RawProblem(input);Check(problem==null,problem);}
   bool reading=output==null||preset!=null; if(output==null)output=Path.Combine(Path.GetTempPath(),"read.jpg"); bool tif=Path.GetExtension(output).StartsWith(".t",StringComparison.OrdinalIgnoreCase);
   string dir=Path.Combine(Path.GetDirectoryName(output),"iedt-"+Guid.NewGuid().ToString("N"));
   Directory.CreateDirectory(dir);
