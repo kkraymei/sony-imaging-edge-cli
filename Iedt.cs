@@ -60,15 +60,16 @@ partial class Iedt {
   }
  }
  static int Orientation(Image im){return im.PropertyIdList.Contains(274)?BitConverter.ToUInt16(im.GetPropertyItem(274).Value,0):1;}
- sealed class ImageFacts{public int Width,Height,Orientation,Depth;public long Bytes;}
+ sealed class ImageFacts{public int Width,Height,Orientation,Depth;public long Bytes,Written;}
  // Opens the image with GDI+ validation. A damaged TIFF usually fails here; a JPEG cut short does not.
  static ImageFacts ReadImage(string path,int bits=0,bool shareRead=false){
+  long written=File.GetLastWriteTimeUtc(path).Ticks;
   using(var f=File.Open(path,FileMode.Open,FileAccess.Read,shareRead?FileShare.Read:FileShare.None))
   using(var im=Image.FromStream(f,false,true)){
    bool tif=im.RawFormat.Guid==System.Drawing.Imaging.ImageFormat.Tiff.Guid;
    int depth=tif?BitConverter.ToUInt16(im.GetPropertyItem(258).Value,0):8;
    Check(bits==0 || (depth==bits && (bits==16?tif:im.RawFormat.Guid==System.Drawing.Imaging.ImageFormat.Jpeg.Guid)),"Unexpected image format or depth");
-   return new ImageFacts{Width=im.Width,Height=im.Height,Orientation=Orientation(im),Depth=depth,Bytes=f.Length};
+   return new ImageFacts{Width=im.Width,Height=im.Height,Orientation=Orientation(im),Depth=depth,Bytes=f.Length,Written=written};
   }
  }
  static object Inspect(string path,int bits=0,bool shareRead=false){
@@ -174,7 +175,7 @@ partial class Iedt {
   var custom=Environment.GetEnvironmentVariable("IEDT_RETRIES");
   if(custom!=null&&int.TryParse(custom,out value)&&value>=0&&value<=3)retries=value;
   for(int attempt=0;;attempt++){
-   try{settings=null;lookSkipped=false;RunEditOnce(input,output,session);return;}
+   try{settings=null;lookSkipped=false;rendered=null;RunEditOnce(input,output,session);return;}
    catch(Exception e){
     bool written=output!=null&&File.Exists(output)||preset!=null&&File.Exists(preset);
     if(attempt>=retries||written||permanent.Any(p=>e.Message.StartsWith(p)))throw;

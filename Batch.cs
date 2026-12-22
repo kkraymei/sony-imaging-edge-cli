@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -34,9 +35,34 @@ partial class Iedt {
  }
  static string Hex(byte[] bytes){return String.Concat(bytes.Select(b=>b.ToString("x2")));}
  static string HashText(string value){using(var sha=SHA256.Create())return Hex(sha.ComputeHash(Encoding.UTF8.GetBytes(value)));}
+ // SHA256.Create() is managed code on .NET Framework; the Windows provider is about three times faster.
  static string HashFile(string path){
-  using(var sha=SHA256.Create())
-  using(var stream=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read))return Hex(sha.ComputeHash(stream));
+  using(var sha=new SHA256Cng())
+  using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1<<20))return Hex(sha.ComputeHash(stream));
+ }
+ [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)] static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr sa,uint disposition,uint flags,IntPtr template);
+ [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)] static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle h,StringBuilder b,uint size,uint flags);
+ // The folder behind junctions and links, so two names for one output folder share a job lock.
+ // Parts that do not exist yet are kept as given; so is the whole path when Windows cannot resolve it.
+ static string RealPath(string path){
+  string dir=path,rest="";
+  while(dir!=null&&!Directory.Exists(dir)){rest="\\"+Path.GetFileName(dir)+rest;dir=Path.GetDirectoryName(dir);}
+  if(dir==null)return path;
+  using(var h=CreateFileW(dir,0,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero)){ // OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS
+   var b=new StringBuilder(32768);
+   if(h.IsInvalid)return path;
+   uint n=GetFinalPathNameByHandleW(h,b,(uint)b.Capacity,0);
+   return n==0||n>=b.Capacity?path:b.ToString().TrimEnd((char)92)+rest;
+  }
+ }
+ // The fingerprint binds file names and contents, not folders. A project folder that was renamed or is reached
+ // through a junction keeps its journal; finished outputs are still checked by hash at their current place.
+ static bool RebaseJournal(BatchJournal journal,string source,string output,List<string> inputs,List<string> outputs){
+  Func<string,string,bool> same=(a,b)=>String.Equals(Path.GetFileName(a),Path.GetFileName(b),StringComparison.OrdinalIgnoreCase);
+  for(int i=0;i<inputs.Count;i++)if(!same(journal.Items[i].Input,inputs[i])||!same(journal.Items[i].Output,outputs[i]))return false;
+  for(int i=0;i<inputs.Count;i++){journal.Items[i].Input=inputs[i];journal.Items[i].Output=outputs[i];}
+  journal.Source=source;journal.Output=output;
+  return true;
  }
  static string BatchPath(string output){return Path.Combine(output,".iedt-batch.json");}
  static void WriteBatchJournal(string path,BatchJournal journal){
@@ -94,9 +120,11 @@ partial class Iedt {
   return x.Written!=0&&f.Exists&&f.Length==x.Bytes&&f.LastWriteTimeUtc.Ticks==x.Written;
  }
  // Reads and records a new output. The time is taken first: a later write makes Unchanged false, never true.
- static void CommitBatchOutput(BatchItem x,string format){
+ // seen: facts from the check right after rendering, used only while size and time still match (a move keeps both).
+ static void CommitBatchOutput(BatchItem x,string format,ImageFacts seen=null){
   if(format!="xml"){
-   var image=ReadImage(x.Output,format=="tif"?16:8);
+   var f=new FileInfo(x.Output);
+   var image=seen!=null&&f.Exists&&seen.Bytes==f.Length&&seen.Written==f.LastWriteTimeUtc.Ticks?seen:ReadImage(x.Output,format=="tif"?16:8);
    x.Orientation=image.Orientation;x.Width=image.Width;x.Height=image.Height;x.Depth=image.Depth;
   }
   x.Written=File.GetLastWriteTimeUtc(x.Output).Ticks;
@@ -150,7 +178,7 @@ partial class Iedt {
   Check(Directory.Exists(source),"Batch source directory not found: "+source);
   Check(!File.Exists(output),"Batch destination is a file: "+output);
   System.Threading.Mutex job=null,renderGate=null;EditSession editSession=null;
-  if(apply){try{job=AcquireGate("Local\\IEDTJob_"+HashText(output.ToLowerInvariant()),"another IEDT batch for this output");}catch(Exception e){return BatchFailure(null,e.Message);}}
+  if(apply){try{job=AcquireGate("Local\\IEDTJob_"+HashText(RealPath(output).ToLowerInvariant()),"another IEDT batch for this output");}catch(Exception e){return BatchFailure(null,e.Message);}}
   try{
   string ext="."+format;
   var inputs=Directory.EnumerateFiles(source,"*",SearchOption.TopDirectoryOnly).Where(p=>jpeg?IsJpeg(p):String.Equals(Path.GetExtension(p),".ARW",StringComparison.OrdinalIgnoreCase)).OrderBy(p=>Path.GetFileName(p),StringComparer.OrdinalIgnoreCase).ThenBy(p=>Path.GetFileName(p),StringComparer.Ordinal).ToList();
@@ -171,9 +199,7 @@ partial class Iedt {
    try{journal=ReadBatchJournal(journalPath);}catch(Exception e){return BatchFailure(null,"Cannot read batch journal: "+e.Message);}
    if(journal.Fingerprint!=fingerprint)return BatchFailure(journal,"Batch destination belongs to a different source, format, preset or setting. Use a fresh output directory.");
    if(journal.Items.Count!=inputs.Count)return BatchFailure(journal,"Batch journal item count differs from its fingerprint");
-   for(int i=0;i<inputs.Count;i++){
-    if(!String.Equals(journal.Items[i].Input,inputs[i],StringComparison.OrdinalIgnoreCase)||!String.Equals(journal.Items[i].Output,outputs[i],StringComparison.OrdinalIgnoreCase))return BatchFailure(journal,"Batch journal paths do not match its fingerprint");
-   }
+   if(!RebaseJournal(journal,source,output,inputs,outputs))return BatchFailure(journal,"Batch journal file names do not match its fingerprint");
   }else{
    if(resume)return BatchFailure(null,"No batch journal to resume in "+output);
    var occupied=outputs.Where(File.Exists).ToArray();
@@ -217,7 +243,7 @@ partial class Iedt {
       preset=format=="xml"?item.Output:null;settings=null;
       if(reuse)RunEdit(item.Input,item.Output,editSession);
       else using(var gate=AcquireExport()){try{RunEdit(item.Input,item.Output);}finally{gate.ReleaseMutex();}}
-      CommitBatchOutput(item,format);item.LookSkipped=lookSkipped;item.Status="done";item.Error=null;row=0;
+      CommitBatchOutput(item,format,rendered);item.LookSkipped=lookSkipped;item.Status="done";item.Error=null;row=0;
      }catch(Exception e){
       item.Status="failed";item.Error=e.Message;row++;
       try{WriteBatchJournal(journalPath,journal);}catch{}
