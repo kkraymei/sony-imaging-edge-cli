@@ -33,6 +33,14 @@ partial class Iedt {
   public string Updated {get;set;}
   public List<BatchItem> Items {get;set;}
  }
+ // Photos of a batch, in the order they are rendered; plans bind the same list.
+ // "._name" files are Finder's side files on exFAT and network disks written by a Mac, not photos.
+ static List<string> BatchInputs(string source,bool jpeg){
+  Check(Directory.Exists(source),"Batch source directory not found: "+source);
+  return Directory.EnumerateFiles(source,"*",SearchOption.TopDirectoryOnly)
+   .Where(p=>!Path.GetFileName(p).StartsWith("._",StringComparison.Ordinal)&&(jpeg?IsJpeg(p):String.Equals(Path.GetExtension(p),".ARW",StringComparison.OrdinalIgnoreCase)))
+   .OrderBy(p=>Path.GetFileName(p),StringComparer.OrdinalIgnoreCase).ThenBy(p=>Path.GetFileName(p),StringComparer.Ordinal).ToList();
+ }
  static string Hex(byte[] bytes){return String.Concat(bytes.Select(b=>b.ToString("x2")));}
  static string HashText(string value){using(var sha=SHA256.Create())return Hex(sha.ComputeHash(Encoding.UTF8.GetBytes(value)));}
  // SHA256.Create() is managed code on .NET Framework; the Windows provider is about three times faster.
@@ -181,7 +189,7 @@ partial class Iedt {
   if(apply){try{job=AcquireGate("Local\\IEDTJob_"+HashText(RealPath(output).ToLowerInvariant()),"another IEDT batch for this output");}catch(Exception e){return BatchFailure(null,e.Message);}}
   try{
   string ext="."+format;
-  var inputs=Directory.EnumerateFiles(source,"*",SearchOption.TopDirectoryOnly).Where(p=>jpeg?IsJpeg(p):String.Equals(Path.GetExtension(p),".ARW",StringComparison.OrdinalIgnoreCase)).OrderBy(p=>Path.GetFileName(p),StringComparer.OrdinalIgnoreCase).ThenBy(p=>Path.GetFileName(p),StringComparer.Ordinal).ToList();
+  var inputs=BatchInputs(source,jpeg);
   Check(inputs.Count>0,"No "+(jpeg?"JPEG":"ARW")+" files in "+source);
   if(!jpeg)RejectGeometry(format=="xml");
   if(jpeg){

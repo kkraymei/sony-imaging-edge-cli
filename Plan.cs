@@ -36,12 +36,7 @@ partial class Iedt {
   var p=Positionals(argv);
   Check(p.Length>=2,"Plan needs an input");
   if(p[0]!="batch")return new List<string>{Full(p[1])};
-  string source=Full(p[1]);
-  Check(Directory.Exists(source),"Batch source directory not found: "+source);
-  bool jpeg=OptionValue(argv,"--input")=="jpeg";
-  return Directory.EnumerateFiles(source,"*",SearchOption.TopDirectoryOnly)
-   .Where(x=>jpeg?IsJpeg(x):String.Equals(Path.GetExtension(x),".ARW",StringComparison.OrdinalIgnoreCase))
-   .OrderBy(x=>Path.GetFileName(x),StringComparer.OrdinalIgnoreCase).ThenBy(x=>Path.GetFileName(x),StringComparer.Ordinal).ToList();
+  return BatchInputs(Full(p[1]),OptionValue(argv,"--input")=="jpeg");
  }
  static Dictionary<string,object> PlanState(string[] argv){
   var inputs=PlanInputs(argv);

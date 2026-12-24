@@ -61,16 +61,43 @@ partial class Iedt {
  }
  static int Orientation(Image im){return im.PropertyIdList.Contains(274)?BitConverter.ToUInt16(im.GetPropertyItem(274).Value,0):1;}
  sealed class ImageFacts{public int Width,Height,Orientation,Depth;public long Bytes,Written;}
- // Opens the image with GDI+ validation. A damaged TIFF usually fails here; a JPEG cut short does not.
+ // GDI+ opens a JPEG cut short without an error. True when the main picture has its end-of-image marker: segments
+ // are skipped by length, so the marker of an embedded thumbnail does not count, and padding after the end is fine.
+ static bool JpegEnds(Stream f){
+  f.Position=2;
+  while(true){
+   int a=f.ReadByte(),marker=f.ReadByte();
+   while(a==255&&marker==255)marker=f.ReadByte();
+   if(a!=255||marker<0)return false;
+   if(marker==0xD9)return true;
+   if(marker==1||marker>=0xD0&&marker<=0xD7)continue;
+   int high=f.ReadByte(),low=f.ReadByte();
+   if(low<0||(high<<8|low)<2)return false;
+   f.Position+=(high<<8|low)-2;
+   if(marker==0xDA)break;
+  }
+  // Compressed data never holds FF D9.
+  var buffer=new byte[1<<20];int n;bool ff=false;
+  while((n=f.Read(buffer,0,buffer.Length))>0){
+   if(ff&&buffer[0]==0xD9)return true;
+   for(int i=Array.IndexOf(buffer,(byte)255,0,n);i>=0&&i+1<n;i=Array.IndexOf(buffer,(byte)255,i+1,n-i-1))if(buffer[i+1]==0xD9)return true;
+   ff=buffer[n-1]==255;
+  }
+  return false;
+ }
+ // Opens the image with GDI+ validation, which usually finds a damaged TIFF, and checks that a JPEG is complete.
+ // An IOException makes InspectSettled wait, in case Edit is still writing.
  static ImageFacts ReadImage(string path,int bits=0,bool shareRead=false){
   long written=File.GetLastWriteTimeUtc(path).Ticks;
-  using(var f=File.Open(path,FileMode.Open,FileAccess.Read,shareRead?FileShare.Read:FileShare.None))
+  using(var f=File.Open(path,FileMode.Open,FileAccess.Read,shareRead?FileShare.Read:FileShare.None)){
+  if(f.ReadByte()==0xFF&&f.ReadByte()==0xD8&&!JpegEnds(f))throw new IOException("Incomplete JPEG "+path);
+  f.Position=0;
   using(var im=Image.FromStream(f,false,true)){
    bool tif=im.RawFormat.Guid==System.Drawing.Imaging.ImageFormat.Tiff.Guid;
    int depth=tif?BitConverter.ToUInt16(im.GetPropertyItem(258).Value,0):8;
    Check(bits==0 || (depth==bits && (bits==16?tif:im.RawFormat.Guid==System.Drawing.Imaging.ImageFormat.Jpeg.Guid)),"Unexpected image format or depth");
    return new ImageFacts{Width=im.Width,Height=im.Height,Orientation=Orientation(im),Depth=depth,Bytes=f.Length,Written=written};
-  }
+  }}
  }
  static object Inspect(string path,int bits=0,bool shareRead=false){
   var i=ReadImage(path,bits,shareRead);
