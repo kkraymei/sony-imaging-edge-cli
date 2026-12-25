@@ -9,14 +9,17 @@ let editBinary = editApp + "/Contents/MacOS/" + (editInfo?["CFBundleExecutable"]
 let adobe = env["IEDT_ADOBE"].map { full($0) }
 
 let usage = """
-iedt status | preset ARW OUT.xml [--preset FILE] [--set key=value]... [--apply] | read ARW|JPEG [--preset FILE] [--set key=value]... | inspect IMAGE | \
+iedt \(iedtVersion) status | preset ARW OUT.xml [--preset FILE] [--set key=value]... [--apply] | read ARW|JPEG [--preset FILE] [--set key=value]... | inspect IMAGE | \
 open ARW|JPEG [--apply] | export ARW|JPEG OUT.jpg|OUT.tif [--preset FILE] [--set key=value]... [--flow PLAN] [--apply] | \
 batch SRC OUT [--input jpeg] --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--strict-look] [--resume] [--apply] | \
-flow PLAN IMAGE [--apply] | approve PLAN.json [--code DIGEST6] | apply PLAN.json [--apply] | rollback PLAN.json [--apply] | trust [status|remove] | ui  \
+flow PLAN IMAGE [--apply] | approve PLAN.json [--code DIGEST6] | apply PLAN.json [--apply] | rollback PLAN.json [--apply] | trust [status|remove] | ui | \
+update [--check|--rollback|--auto] [--json] [--yes] | --version  \
 (read, export, preset and batch accept --silent; export, preset and batch accept --plan PLAN.json, and --apply from a non-interactive caller needs an approved plan)
+update runs creative_update.py iedt \(iedtVersion) in the install folder (default: upgrade); use iedt update --help for its options.
+Set CREATIVE_UPDATE_IEDT=1 to check for updates on interactive runs; stdin/stdout redirection disables the automatic check.
 """
 
-// Runs an Adobe CLI flow when IEDT_ADOBE points to one. Adobe Creative CLI itself is a Windows program.
+// Runs an Adobe CLI flow when IEDT_ADOBE points to one.
 func flow(_ plan: String, _ file: String, apply: Bool) throws -> Int32 {
     guard let adobe, isFile(adobe), isFile(plan), isFile(file) else { throw Err("Missing Adobe CLI (IEDT_ADOBE), plan or input") }
     let p = Process()
@@ -36,12 +39,13 @@ private func command(_ input: [String]) throws -> Int32 {
     guard let verb = a.first, verb != "--help" else { line(usage); return 0 }
     try check(!displays.contains { expected[$0] != nil } || (verb == "read" && a.count == 2 && isJpeg(a[1])), "Display controls require JPEG read")
     if verb == "status" && a.count == 1 {
-        printJson(["edit": J(editApp), "version": J(editVersion), "adobe": J(adobe), "flow": J(adobe.map(isFile) ?? false),
+        printJson(["cliVersion": J(iedtVersion), "edit": J(editApp), "version": J(editVersion), "adobe": J(adobe), "flow": J(adobe.map(isFile) ?? false),
                    "busy": J(!editPids().isEmpty), "accessibility": J(AXIsProcessTrusted())])
         return 0
     }
     if verb == "ui" && a.count == 1 { return try dumpEdit() }
     if verb == "inspect" && a.count == 2 { printJson(try inspect(full(a[1]))); return 0 }
+    if verb == "update" { return try updateCommand(a, apply: apply) }
     if verb == "batch" { return try batch(a, apply: apply) }
     if verb == "flow" && a.count == 3 { return try flow(full(a[1]), full(a[2]), apply: apply) }
     try check((verb == "preset" && a.count == 3) || (["open", "read"].contains(verb) && a.count == 2)
@@ -81,6 +85,8 @@ private func command(_ input: [String]) throws -> Int32 {
 func start() -> Int32 {
     var args = Array(CommandLine.arguments.dropFirst())
     if args.first == guardVerb { return guardEdit(args) }
+    if args.count == 1 && (args[0] == "--version" || args[0] == "version") { line(iedtVersion); return 0 }
+    maybeAutoUpdate(args)
     do {
         if let code = try plans(&args) { return code }
         try readSilent(&args)
