@@ -72,7 +72,7 @@ partial class Iedt {
   Check(count<=1,"Duplicate --silent");
   if(!requested||Truthy(SilentChild))return null;
   string command=Command(args);
-  if(command==null||command=="status"||command=="inspect"||command=="--help")return null;
+  if(command==null||command=="status"||command=="inspect"||command=="update"||command=="--version"||command=="version"||command=="--help"||command=="-h"||command=="help")return null;
   Check(command!="open","open shows Edit to the user and cannot run silently");
   Check(command!="flow"&&!args.Contains("--flow"),"--silent cannot drive Adobe Flow; export silently, then run the flow");
   return RunSilent(args);

@@ -11,7 +11,12 @@ partial class Iedt {
  static string home=AppDomain.CurrentDomain.BaseDirectory;
  static string edit=Environment.GetEnvironmentVariable("IEDT_EDIT") ??
    DriveInfo.GetDrives().Where(d=>d.DriveType==DriveType.Fixed).Select(d=>Path.Combine(d.Name,@"Program Files\Sony\Imaging Edge\Edit.exe")).FirstOrDefault(File.Exists);
- static string adobe=Environment.GetEnvironmentVariable("IEDT_ADOBE") ?? Path.GetFullPath(Path.Combine(home,@"..\AdobeCLI\adobe.exe"));
+ static string adobe=Environment.GetEnvironmentVariable("IEDT_ADOBE") ?? FindAdobe();
+ // The folder next to this one: the repository name first, then the older short name.
+ static string FindAdobe(){
+  string current=Path.GetFullPath(Path.Combine(home,@"..\adobe-creative-cli\adobe.exe")),old=Path.GetFullPath(Path.Combine(home,@"..\AdobeCLI\adobe.exe"));
+  return File.Exists(current)||!File.Exists(old)?current:old;
+ }
  static JavaScriptSerializer json=new JavaScriptSerializer{MaxJsonLength=int.MaxValue};
  static void Print(object o){Console.WriteLine(json.Serialize(o));}
  sealed class PhaseTimer {
@@ -354,10 +359,15 @@ partial class Iedt {
   var info=new ProcessStartInfo(adobe,"flow "+Quote(plan)+" --set "+Quote("input="+file)+(apply?" --apply":"")){UseShellExecute=false};
   using(var p=Process.Start(info)){p.WaitForExit();return p.ExitCode;}
  }
-  const string usage="iedt status | preset ARW OUT.xml [--preset FILE] [--set key=value]... [--apply] | read ARW|JPEG [--preset FILE] [--set key=value]... | inspect IMAGE | open ARW|JPEG [--apply] | export ARW|JPEG OUT.jpg|OUT.tif [--preset FILE] [--set key=value]... [--flow PLAN] [--apply] | batch SRC OUT [--input jpeg] --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--strict-look] [--resume] [--apply] | flow PLAN IMAGE [--apply] | approve PLAN.json [--code DIGEST6] | apply PLAN.json [--apply] | rollback PLAN.json [--apply] | trust [status|remove]  (read, export, preset and batch accept --silent; export, preset and batch accept --plan PLAN.json, and --apply from a non-interactive caller needs an approved plan)";
+  static readonly string usage="iedt "+CliVersion+" status | preset ARW OUT.xml [--preset FILE] [--set key=value]... [--apply] | read ARW|JPEG [--preset FILE] [--set key=value]... | inspect IMAGE | open ARW|JPEG [--apply] | export ARW|JPEG OUT.jpg|OUT.tif [--preset FILE] [--set key=value]... [--flow PLAN] [--apply] | batch SRC OUT [--input jpeg] --format jpg|tif|xml [--preset FILE] [--set key=value]... [--reuse] [--strict-look] [--resume] [--apply] | flow PLAN IMAGE [--apply] | approve PLAN.json [--code DIGEST6] | apply PLAN.json [--apply] | rollback PLAN.json [--apply] | trust [status|remove] | update [--check|--rollback|--auto] [--json] [--yes] | --version\n"+
+  "read, export, preset and batch accept --silent; export, preset and batch accept --plan PLAN.json, and --apply from a non-interactive caller needs an approved plan.\n"+
+  "update runs creative_update.py iedt "+CliVersion+" in the install folder (default: upgrade); use iedt update --help for its options.\n"+
+  "Set CREATIVE_UPDATE_IEDT=1 to check for updates on interactive runs; stdin/stdout redirection disables the automatic check.";
  static int Main(string[] args){
   Console.OutputEncoding=new UTF8Encoding(false);
   try{
+   if(args.Length==1&&(args[0]=="--version"||args[0]=="version")){Console.WriteLine(CliVersion);return 0;}
+   MaybeAutoUpdate(args);
    var planned=Plans(ref args); if(planned!=null)return planned.Value;
    var silent=Silent(ref args); if(silent!=null)return FinishPlan(silent.Value);
    return FinishPlan(Run(args));
@@ -367,9 +377,10 @@ partial class Iedt {
   try{
    args=Parse(args); bool apply=args.Contains("--apply");
    Check(args.Count(x=>x=="--apply")<=1,"Duplicate --apply"); var a=args.Where(x=>x!="--apply").ToArray();
-   if(a.Length==0||a[0]=="--help"){Console.WriteLine(usage);return 0;}
+   if(a.Length==0||a[0]=="--help"||a[0]=="-h"||a[0]=="help"){Console.WriteLine(usage);return 0;}
+   if(a[0]=="update")return UpdateCommand(a,apply);
    Check(!displays.Any(expected.ContainsKey)||(a[0]=="read"&&a.Length==2&&IsJpeg(a[1])),"Display controls require JPEG read");
-   if(a[0]=="status" && a.Length==1){Print(new {edit,version=File.Exists(edit)?FileVersionInfo.GetVersionInfo(edit).FileVersion:null,adobe,flow=File.Exists(adobe),busy=Process.GetProcessesByName("Edit").Length>0});return 0;}
+   if(a[0]=="status" && a.Length==1){Print(new {cliVersion=CliVersion,edit,version=File.Exists(edit)?FileVersionInfo.GetVersionInfo(edit).FileVersion:null,adobe,flow=File.Exists(adobe),busy=Process.GetProcessesByName("Edit").Length>0});return 0;}
    if(a[0]=="inspect"&&a.Length==2){Print(Inspect(Full(a[1])));return 0;}
    if(a[0]=="batch")return Batch(a,apply);
    if(a[0]=="flow"&&a.Length==3)return Flow(Full(a[1]),Full(a[2]),apply);

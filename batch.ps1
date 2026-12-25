@@ -28,7 +28,8 @@ $code=$LASTEXITCODE
 $text=$lines -join [Environment]::NewLine
 if($code){Write-Output $text;exit $code}
 $result=$text|ConvertFrom-Json
-$adobe=if($env:IEDT_ADOBE){$env:IEDT_ADOBE}else{Join-Path $PSScriptRoot '..\AdobeCLI\adobe.exe'}
+$adobe=if($env:IEDT_ADOBE){$env:IEDT_ADOBE}else{Join-Path $PSScriptRoot '..\adobe-creative-cli\adobe.exe'}
+if(!$env:IEDT_ADOBE -and !(Test-Path -LiteralPath $adobe)){$adobe=Join-Path $PSScriptRoot '..\AdobeCLI\adobe.exe'}
 if(!(Test-Path -LiteralPath $adobe -PathType Leaf)){Write-Output $text;throw "Adobe CLI not found: $adobe"}
 foreach($output in $result.outputs){
  & $adobe flow $Flow --set "input=$output" --apply
