@@ -1,0 +1,8 @@
+{
+  "name":"Sony 原厂显影与 Adobe 元数据读取",
+  "vars":{"input":"D:\\Photos\\source.ARW","output":"D:\\Photos\\result.jpg","look":"FL","ev":"0.50","wb":"4800","dro":"60"},
+  "steps":[
+    {"id":"sony","run":["iedt","export","${vars.input}","${vars.output}","--set","look=${vars.look}","--set","exposure=${vars.ev}","--set","wb=${vars.wb}","--set","dro=${vars.dro}"]},
+    {"id":"metadata","run":["acr","read","${sony.output}"]}
+  ]
+}

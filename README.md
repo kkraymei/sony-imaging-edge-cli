@@ -42,3 +42,12 @@ Windows example. Substitute an existing source folder and a separate, empty dest
 ---
 
 [第三方许可声明 / Third-party notices](THIRD_PARTY_NOTICES.md)
+
+## Version 1.0.0 / v1.0.0
+
+- Windows and macOS CLI sources, build scripts, version reporting and the optional verified update-helper integration.
+- Windows: build with PowerShell 7 and the .NET Framework C# compiler: `./build.ps1`; check `./iedt.exe --version`.
+- macOS: see [macOS instructions](mac/README.md).
+- [Detailed command reference](README-details.md), [offline testing](DEVELOPMENT.md), [update configuration](UPDATE.md).
+
+Native Sony RAW rendering still requires an installed Sony Edit desktop application; headless native RAW development is not claimed. Host-dependent operations and macOS live behavior require platform-specific verification.

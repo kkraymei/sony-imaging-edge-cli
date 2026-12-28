@@ -1,0 +1,11 @@
+{
+ "name":"Sony JPEG 曲线、旋转、裁剪与 Photoshop 缩图",
+ "vars":{"source":"D:\\Photos\\JPEG","output":"D:\\Photos\\Edited","derived":"D:\\Photos\\Web","width":"800"},
+ "steps":[
+  {"id":"develop","run":["iedt","batch","${vars.source}","${vars.output}","--input","jpeg","--format","jpg",
+   "--set","curve-y=0:0,0.25:0.35,0.5:0.7,1:1","--set","curve-r=0:0,0.5:0.55,1:1",
+   "--set","curve-g=0:0,0.5:0.48,1:1","--set","curve-b=0:0,0.5:0.43,1:1",
+   "--set","rotate=90","--set","tilt=25","--set","crop-width=3200","--set","crop-height=4800"]},
+  {"id":"web","run":["ps","batch","--files","${develop.outputs}","${vars.derived}","--format","jpg","--width","${vars.width}"]}
+ ]
+}

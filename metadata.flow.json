@@ -1,0 +1,1 @@
+{"vars":{"input":""},"steps":[{"id":"metadata","run":["acr","read","${vars.input}"]}]}
