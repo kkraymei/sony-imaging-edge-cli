@@ -1,19 +1,35 @@
 # Sony Imaging Edge CLI (IEDT)
 
-用 Sony Imaging Edge Desktop Edit 批量显影 ARW、处理 JPEG、复用原厂 XML 预设，并续跑中断的批次。需要安装 Sony Edit。静默模式仍依赖桌面应用。
+**在 Sony Edit 里调好一张，再把同一套原厂 XML 预设用于整批 ARW。** 可先预览输入、参数和输出路径，导出 JPEG 或 16 位 TIFF，中断后按批次记录续跑。
 
-Use Sony Imaging Edge Desktop Edit to develop ARW files, process JPEGs, reuse Sony XML presets and resume interrupted batches. Install Sony Edit first. Silent mode still relies on the desktop app.
+Batch-develop Sony ARW files with Sony Imaging Edge Desktop Edit. Reuse XML presets, preview adjustments and resume interrupted exports. Silent mode still requires the installed desktop app.
 
-**照片后期 / Photo editing** · [Adobe Creative CLI](https://github.com/kkraymei/adobe-creative-cli) · [Affinity Creative CLI](https://github.com/kkraymei/affinity-creative-cli)
+[Windows x64 下载 / Release](https://github.com/kkraymei/sony-imaging-edge-cli/releases/latest) · [macOS 构建](mac/README.md) · [命令与参数 / Commands](README-details.md) · [Sony 控件](SONY-CONTROLS.md)
 
-**配套视频 / Companion video** · [DJI Studio CLI](https://github.com/kkraymei/dji-studio-cli)
+**关联项目 / Related CLIs** · [Adobe Creative CLI](https://github.com/kkraymei/adobe-creative-cli) · [DJI Studio CLI](https://github.com/kkraymei/dji-studio-cli) · [Affinity Creative CLI](https://github.com/kkraymei/affinity-creative-cli)
+
+![两种输出示意，16 位 TIFF 用于精修，8 位 JPEG 用于审片。Two Sony Edit export paths.](docs/overview.svg)
+
+## 第一次显影 / First batch
+
+Windows 用户下载并完整解压 ZIP，安装 Sony Imaging Edge Desktop Edit，关闭已打开的 Edit 窗口。建议在交互式桌面上先用一张 ARW 副本测试。macOS 提供独立的[源码构建说明](mac/README.md)。
+
+On Windows, extract the ZIP, install Sony Edit and close existing Edit windows. Test a copy of one ARW first. The Windows implementation was tested with Chinese-language Edit `4.1.01.06121` and files from the ILCE-7RM5 and ILCE-7M3. Other versions, languages or cameras require verification.
+
+| 需求 / Task | 对应功能 / Tools |
+| --- | --- |
+| 延续之前的色调 | `--preset` 复用原厂 XML，`--set` 调整曝光、白平衡、创意外观、降噪和曲线等参数 |
+| 先检查再显影 | `read` 检查参数，`batch` 默认预演。批处理默认只读源目录当前层的 ARW |
+| 在脚本里执行 | `--plan` 记录输入与配方，`approve` 核对，`apply` 执行。计划有效期 24 小时，只能使用一次 |
+| 批次中断 | 先核对已有成片并处理文件占用，用 `--resume` 预演剩余项目 |
+| 交给后期 | [Adobe Flow 示例](sony.flow.json) · [批处理示例](batch.flow.json) · [配套视频工具](https://github.com/kkraymei/dji-studio-cli) |
 
 ## 选择输出 / Choose an output
 
 | 输入 / Input | 输出 / Output | 用途 / Use |
 | --- | --- | --- |
-| ARW | TIFF | Lightroom Classic 调色，Photoshop 或 Affinity 精修 / Grade in Lightroom Classic and retouch in Photoshop or Affinity |
-| ARW | JPEG | 快速审片或分享 / Review or sharing |
+| ARW | 16-bit TIFF | Lightroom Classic 调色，Photoshop 或 Affinity 精修 / Grade in Lightroom Classic and retouch in Photoshop or Affinity |
+| ARW | 8-bit JPEG | 快速审片或分享 / Review or sharing |
 | ARW | XML | 保留显影参数 / Save development settings |
 | JPEG | JPEG | 批量调整，会再次压缩 / Batch adjustments with recompression |
 
