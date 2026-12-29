@@ -1,0 +1,2 @@
+# The macOS version is built on a Mac: keep LF even when Windows checks files out with CRLF.
+mac/** text eol=lf

@@ -1,0 +1,44 @@
+.test/
+# Build output: rebuild with build.ps1
+/iedt.exe
+/.iedt-build-*.old.exe
+*.pdb
+__pycache__/
+iedt-trust.json
+# Files moved out for review
+/待清理/
+
+# Local credentials and agent state
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+id_rsa
+id_ed25519
+.codex-gh-auth/
+.claude/settings.local.json
+/research/
+/HANDOFF-2026-12-19.md
+/iedt
+
+# Local and generated assets
+*.ARW
+*.arw
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.icc
+*.log
+*.zip
+*.exe
+*.dll
+*.dylib
+*.bak
+.venv/
+venv/
+.artifacts/
+.local/
+creative_update.json
